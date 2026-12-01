@@ -8,9 +8,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dps.droidpadmacos.bluetooth.BluetoothHidService
 import com.dps.droidpadmacos.bluetooth.HidConstants
+import com.dps.droidpadmacos.bluetooth.IdleMouseReporter
 import com.dps.droidpadmacos.data.DeviceHistoryManager
 import com.dps.droidpadmacos.util.RetryManager
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -35,6 +38,10 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
 
     // Current mouse button state so movement reports include pressed buttons (for drag/select)
     private val currentButtons = AtomicInteger(HidConstants.BUTTON_NONE.toInt())
+    private val browserGestureRequests = IntArray(4)
+    private val browserGestureSent = IntArray(4)
+    private var idleProtectionRequested = false
+    private var idleProtectionJob: Job? = null
 
     // Connection retry management
     private val retryManager = RetryManager()
@@ -76,6 +83,7 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
 
+                updateIdleProtection()
                 previousState = state
             }
         }
@@ -149,6 +157,32 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
             accumulatedY.addAndGet(-sendY.toInt() * SCALE_FACTOR)
         }
     }
+
+    fun setIdleProtectionActive(active: Boolean) {
+        idleProtectionRequested = active
+        updateIdleProtection()
+    }
+
+    private fun updateIdleProtection() {
+        if (!idleProtectionRequested || connectionState.value !is BluetoothHidService.ConnectionState.Connected) {
+            idleProtectionJob?.cancel()
+            idleProtectionJob = null
+        } else if (idleProtectionJob?.isActive != true) {
+            idleProtectionJob = viewModelScope.launch {
+                while (isActive) {
+                    bluetoothService.sendIdleMouseReport()
+                    delay(IdleMouseReporter.INTERVAL_MS)
+                }
+            }
+        }
+    }
+
+    fun warmUpMouseConnection() {
+        if (idleProtectionRequested) bluetoothService.sendIdleMouseReport()
+    }
+
+    fun idleLatencyDiagnostics(): String = "IdleLatency requested=$idleProtectionRequested " +
+        "running=${idleProtectionJob?.isActive == true} ${bluetoothService.mouseReportDiagnostics()}"
 
     fun sendLeftClick() {
         viewModelScope.launch {
@@ -225,6 +259,26 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
         // Convenience overload for keys without modifiers
         sendKeyPress(HidConstants.MOD_NONE, keyCode)
     }
+
+    fun sendBrowserBack() = sendBrowserGesture(0, HidConstants.KEY_LEFT_BRACKET)
+    fun sendBrowserForward() = sendBrowserGesture(1, HidConstants.KEY_RIGHT_BRACKET)
+    fun sendBrowserZoom(zoomIn: Boolean) = sendBrowserGesture(
+        if (zoomIn) 2 else 3, if (zoomIn) HidConstants.KEY_EQUAL else HidConstants.KEY_MINUS
+    )
+
+    private fun sendBrowserGesture(index: Int, keyCode: Byte) {
+        browserGestureRequests[index]++
+        viewModelScope.launch {
+            if (bluetoothService.sendKeyPress(HidConstants.MOD_LEFT_GUI, keyCode)) {
+                browserGestureSent[index]++
+            }
+        }
+    }
+
+    fun browserGestureDiagnostics(): String = "BrowserGestures " +
+        listOf("back", "forward", "zoomIn", "zoomOut").mapIndexed { index, name ->
+            "$name=${browserGestureSent[index]}/${browserGestureRequests[index]}"
+        }.joinToString(" ") + " (HID sent/requested)"
 
     fun sendKeyPress(modifiers: Byte, keyCode: Byte) {
         viewModelScope.launch {

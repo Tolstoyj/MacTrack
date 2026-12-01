@@ -21,7 +21,11 @@ class EnhancedGestureDetector(
     private val onFourFingerSwipeRight: () -> Unit,
     private val onPinchZoom: (scale: Float) -> Unit,
     private val onDragStart: () -> Unit = {},  // Called when drag begins (press button)
-    private val onDragEnd: () -> Unit = {}     // Called when drag ends (release button)
+    private val onDragEnd: () -> Unit = {},    // Called when drag ends (release button)
+    private val onTwoFingerSwipeLeft: () -> Unit = {},
+    private val onTwoFingerSwipeRight: () -> Unit = {},
+    private val twoFingerNavigationEnabled: Boolean = true,
+    touchDensity: Float = 1f
 ) {
 
     private var lastX = 0f
@@ -35,6 +39,23 @@ class EnhancedGestureDetector(
     private var lastScrollY = 0f
     private var isGesturing = false
     private var isDragging = false  // Track if we're in drag mode
+    private var pendingMoveX = 0f
+    private var pendingMoveY = 0f
+
+    private enum class TwoFingerGesture { PENDING, SCROLL, PINCH, HORIZONTAL }
+    private var twoFingerGesture = TwoFingerGesture.PENDING
+    private var twoFingerMoved = false
+    private var twoFingerEnded = false
+    private var twoFingerStartX = 0f
+    private var twoFingerStartY = 0f
+    private var firstFingerStartX = 0f
+    private var secondFingerStartX = 0f
+    private val twoFingerSlop = 8f * touchDensity.coerceAtLeast(1f)
+    private val navigationThreshold = 64f * touchDensity.coerceAtLeast(1f)
+    private val horizontalDominance = 1.5f
+    private val pinchStartDistance = 32f * touchDensity.coerceAtLeast(1f)
+    private val pinchStartFingerTravel = 12f * touchDensity.coerceAtLeast(1f)
+    private val pinchStepFingerTravel = 8f * touchDensity.coerceAtLeast(1f)
 
     // For three/four finger gestures
     private var gestureStartX = 0f
@@ -42,6 +63,10 @@ class EnhancedGestureDetector(
 
     // For pinch zoom
     private var initialDistance = 0f
+    private var pinchFirstX = 0f
+    private var pinchFirstY = 0f
+    private var pinchSecondX = 0f
+    private var pinchSecondY = 0f
 
     // Handler for drag timer
     private val handler = Handler(Looper.getMainLooper())
@@ -59,7 +84,7 @@ class EnhancedGestureDetector(
 
     // Thresholds
     private val tapTimeThreshold = 200L
-    private val tapMovementThreshold = 15f  // Increased from 20f
+    private val tapMovementThreshold = 6f  // Start pointer movement sooner; ignore small tap jitter.
     private val dragTimeThreshold = 250L    // Hold for 250ms to start dragging
     private val gestureThreshold = 100f
 
@@ -95,6 +120,11 @@ class EnhancedGestureDetector(
         isScrolling = false
         isGesturing = false
         isDragging = false
+        pendingMoveX = 0f
+        pendingMoveY = 0f
+        twoFingerMoved = false
+        twoFingerEnded = false
+        twoFingerGesture = TwoFingerGesture.PENDING
 
         // Start drag timer - will trigger after dragTimeThreshold if finger stays down
         handler.postDelayed(dragTimer, dragTimeThreshold)
@@ -103,14 +133,26 @@ class EnhancedGestureDetector(
     private fun handlePointerDown(event: MotionEvent) {
         // Cancel drag timer when second finger goes down
         handler.removeCallbacks(dragTimer)
+        if (isDragging) {
+            onDragEnd()
+            isDragging = false
+        }
+        if (event.pointerCount > 2) twoFingerEnded = true
 
         when (event.pointerCount) {
             2 -> {
                 initialPointerCount = 2
                 isScrolling = false
+                twoFingerMoved = false
+                twoFingerEnded = false
+                twoFingerGesture = TwoFingerGesture.PENDING
+                twoFingerStartX = calculateAverageX(event)
+                twoFingerStartY = calculateAverageY(event)
+                firstFingerStartX = event.getX(0)
+                secondFingerStartX = event.getX(1)
                 lastScrollY = calculateAverageY(event)
                 touchStartTime = System.currentTimeMillis()
-                initialDistance = calculateDistance(event)
+                rememberPinchPositions(event)
             }
             3 -> {
                 initialPointerCount = 3
@@ -153,6 +195,9 @@ class EnhancedGestureDetector(
             // Cancel drag timer - user is moving cursor, not dragging
             handler.removeCallbacks(dragTimer)
             isMoving = true
+            // Include the movement used to cross the activation threshold.
+            lastX = touchStartX
+            lastY = touchStartY
         }
 
         // If already dragging, mark as moving to prevent click on release
@@ -164,8 +209,18 @@ class EnhancedGestureDetector(
         val deltaX = (currentX - lastX) * movementSensitivity
         val deltaY = (currentY - lastY) * movementSensitivity
 
-        if ((isMoving || isDragging) && (abs(deltaX) > 1 || abs(deltaY) > 1)) {
-            onMove(deltaX.roundToInt(), deltaY.roundToInt())
+        if (isMoving || isDragging) {
+            // Unbuffered input can contain many subpixel deltas. Keep the remainder
+            // instead of dropping slow motion whenever a sample rounds to zero.
+            pendingMoveX += deltaX
+            pendingMoveY += deltaY
+            val sendX = pendingMoveX.roundToInt()
+            val sendY = pendingMoveY.roundToInt()
+            if (sendX != 0 || sendY != 0) {
+                pendingMoveX -= sendX
+                pendingMoveY -= sendY
+                onMove(sendX, sendY)
+            }
         }
 
         lastX = currentX
@@ -173,29 +228,98 @@ class EnhancedGestureDetector(
     }
 
     private fun handleTwoFingerMove(event: MotionEvent) {
-        if (initialPointerCount != 2 || event.pointerCount < 2) return
+        if (initialPointerCount != 2 || event.pointerCount < 2 || twoFingerEnded) return
 
-        // Check for pinch zoom
+        val deltaX = calculateAverageX(event) - twoFingerStartX
+        val deltaY = calculateAverageY(event) - twoFingerStartY
+        val firstDeltaX = event.getX(0) - firstFingerStartX
+        val secondDeltaX = event.getX(1) - secondFingerStartX
         val currentDistance = calculateDistance(event)
         val distanceDelta = currentDistance - initialDistance
-
-        if (abs(distanceDelta) > 20) {
-            val scale = currentDistance / initialDistance
-            onPinchZoom(scale)
-            initialDistance = currentDistance
-        } else {
-            // Scroll
-            val currentY = calculateAverageY(event)
-            val deltaY = (currentY - lastScrollY) * scrollSensitivity
-
-            if (abs(deltaY) > 5) {
-                isScrolling = true
-                // Natural scrolling like macOS
-                onScroll((-deltaY / 10).roundToInt())
-            }
-
-            lastScrollY = currentY
+        if (abs(deltaX) > twoFingerSlop || abs(deltaY) > twoFingerSlop || abs(distanceDelta) > 20f) {
+            twoFingerMoved = true
         }
+
+        // Lock intent for this contact pair. Scrolling or pinching must never
+        // turn into page navigation when the fingers drift sideways later.
+        if (twoFingerGesture == TwoFingerGesture.PENDING) {
+            twoFingerGesture = when {
+                abs(distanceDelta) >= maxOf(pinchStartDistance, initialDistance * .2f) &&
+                    abs(distanceDelta) > maxOf(abs(deltaX), abs(deltaY)) &&
+                    bothFingersPinching(event, pinchStartFingerTravel) ->
+                    TwoFingerGesture.PINCH
+                abs(deltaX) > twoFingerSlop && abs(deltaX) > abs(deltaY) * horizontalDominance &&
+                    firstDeltaX * deltaX > 0f && secondDeltaX * deltaX > 0f &&
+                    minOf(abs(firstDeltaX), abs(secondDeltaX)) > twoFingerSlop / 2f ->
+                    TwoFingerGesture.HORIZONTAL
+                abs(deltaY) > twoFingerSlop -> TwoFingerGesture.SCROLL
+                else -> TwoFingerGesture.PENDING
+            }
+        }
+
+        when (twoFingerGesture) {
+            TwoFingerGesture.PINCH -> if (initialDistance > 0f) {
+                val scale = currentDistance / initialDistance
+                // Browser zoom uses discrete shortcuts. Require a meaningful
+                // relative change so finger jitter cannot spam zoom commands.
+                if ((scale >= 1.2f || scale <= 1f / 1.2f) &&
+                    bothFingersPinching(event, pinchStepFingerTravel)) {
+                    onPinchZoom(scale)
+                    rememberPinchPositions(event)
+                }
+            }
+            TwoFingerGesture.SCROLL -> {
+                val currentY = calculateAverageY(event)
+                val scrollDelta = (currentY - lastScrollY) * scrollSensitivity
+                if (abs(scrollDelta) > 5) {
+                    isScrolling = true
+                    onScroll((-scrollDelta / 10).roundToInt())
+                }
+                lastScrollY = currentY
+            }
+            else -> Unit // Horizontal navigation is committed on release.
+        }
+    }
+
+    private fun rememberPinchPositions(event: MotionEvent) {
+        initialDistance = calculateDistance(event)
+        pinchFirstX = event.getX(0)
+        pinchFirstY = event.getY(0)
+        pinchSecondX = event.getX(1)
+        pinchSecondY = event.getY(1)
+    }
+
+    private fun bothFingersPinching(event: MotionEvent, minimumTravel: Float): Boolean {
+        if (initialDistance <= 0f) return false
+        // Project each contact's movement onto the line between the fingers.
+        // A stationary or slightly jittering palm plus one moving finger must
+        // not qualify, even if their separation changes by a large amount.
+        val axisX = (pinchSecondX - pinchFirstX) / initialDistance
+        val axisY = (pinchSecondY - pinchFirstY) / initialDistance
+        val first = (event.getX(0) - pinchFirstX) * axisX + (event.getY(0) - pinchFirstY) * axisY
+        val second = (event.getX(1) - pinchSecondX) * axisX + (event.getY(1) - pinchSecondY) * axisY
+        val increasing = calculateDistance(event) > initialDistance
+        val opposite = if (increasing) first <= -minimumTravel && second >= minimumTravel
+                       else first >= minimumTravel && second <= -minimumTravel
+        return opposite && minOf(abs(first), abs(second)) >= maxOf(abs(first), abs(second)) * .3f
+    }
+
+    private fun finishTwoFingerGesture(event: MotionEvent) {
+        if (initialPointerCount != 2 || twoFingerEnded || event.pointerCount != 2) return
+        handleTwoFingerMove(event)
+        twoFingerEnded = true
+        if (!twoFingerNavigationEnabled || twoFingerGesture != TwoFingerGesture.HORIZONTAL) return
+        val deltaX = calculateAverageX(event) - twoFingerStartX
+        val deltaY = calculateAverageY(event) - twoFingerStartY
+        val firstDelta = event.getX(0) - firstFingerStartX
+        val secondDelta = event.getX(1) - secondFingerStartX
+        // Both fingers must translate together; an anchored finger or a pinch
+        // is not a swipe. Reversing before release can cancel the navigation.
+        if (abs(deltaX) < navigationThreshold || abs(deltaX) <= abs(deltaY) * horizontalDominance ||
+            firstDelta * deltaX <= 0f || secondDelta * deltaX <= 0f ||
+            minOf(abs(firstDelta), abs(secondDelta)) < navigationThreshold / 2f ||
+            abs(calculateDistance(event) - initialDistance) > maxOf(20f, abs(deltaX) / 2f)) return
+        if (deltaX > 0) onTwoFingerSwipeRight() else onTwoFingerSwipeLeft()
     }
 
     private fun handleThreeFingerMove(event: MotionEvent) {
@@ -268,7 +392,7 @@ class EnhancedGestureDetector(
                 if (initialPointerCount == 1 && !isMoving && isQuickTap) {
                     // Single tap - left click
                     onLeftClick()
-                } else if (initialPointerCount == 2 && !isScrolling && isQuickTap) {
+                } else if (initialPointerCount == 2 && !twoFingerMoved && !isScrolling && isQuickTap) {
                     // Two-finger tap - right click
                     onRightClick()
                 } else if (initialPointerCount == 3 && !isGesturing && isQuickTap) {
@@ -278,6 +402,7 @@ class EnhancedGestureDetector(
                 reset()
             }
             MotionEvent.ACTION_POINTER_UP -> {
+                finishTwoFingerGesture(event)
                 // One finger lifted, but others remain
                 if (event.pointerCount == 2) {
                     val remainingIndex = if (event.actionIndex == 0) 1 else 0
@@ -314,12 +439,18 @@ class EnhancedGestureDetector(
     fun reset() {
         // Cancel any pending drag timer
         handler.removeCallbacks(dragTimer)
+        if (isDragging) onDragEnd()
 
         isMoving = false
         isScrolling = false
         isGesturing = false
         isDragging = false
         initialPointerCount = 0
+        pendingMoveX = 0f
+        pendingMoveY = 0f
+        twoFingerGesture = TwoFingerGesture.PENDING
+        twoFingerMoved = false
+        twoFingerEnded = false
     }
 
     fun setMovementSensitivity(sensitivity: Float) {

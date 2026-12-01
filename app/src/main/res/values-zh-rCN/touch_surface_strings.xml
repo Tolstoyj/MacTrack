@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="touch_surface_mode">触控界面</string>
+    <string name="touch_area">触控区</string>
+    <string name="touch_connected">已连接</string>
+    <string name="touch_disconnected">未连接</string>
+    <string name="touch_settings">区域设置</string>
+    <string name="touch_full_controls">完整界面</string>
+    <string name="touch_home">返回桌面</string>
+    <string name="touch_settings_title">触控区域、手势与省电</string>
+    <string name="touch_area_tab">触控区域</string>
+    <string name="touch_power_tab">手势与省电</string>
+    <string name="touch_area_intro">大屏可把触控区放在角落，手掌放在桌面。小屏可选全屏；所有预设都能继续调整。</string>
+    <string name="touch_full_screen">全屏</string>
+    <string name="touch_center">居中</string>
+    <string name="touch_top_left">左上角</string>
+    <string name="touch_top_right">右上角</string>
+    <string name="touch_bottom_left">左下角</string>
+    <string name="touch_bottom_right">右下角</string>
+    <string name="touch_edit_hint">拖动蓝色区域移动位置，拖动四角调整大小。</string>
+    <string name="touch_fullscreen_hint">全屏触控已开启，保留顶部按钮和系统导航边缘。</string>
+    <string name="touch_restrict">仅在所选区域内操作</string>
+    <string name="touch_width">宽度</string>
+    <string name="touch_height">高度</string>
+    <string name="touch_horizontal">水平位置（左 → 右）</string>
+    <string name="touch_vertical">垂直位置（上 → 下）</string>
+    <string name="touch_rotation_hint">旋转后保持相对画面的位置：右下角仍在右下角，大小随可用画面按比例变化。遵循系统旋转锁定。</string>
+    <string name="touch_filter_hint">框外开始的触点不计入手势；操作手指滑出边界会结束本次操作。设备自身的防误触仍可能在应用收到触点前屏蔽输入。</string>
+    <string name="touch_recommended">推荐区域</string>
+    <string name="touch_reduce_idle">减少起步延迟</string>
+    <string name="touch_idle_hint">保持连接活跃，减少停顿后再次滑动的等待。会增加蓝牙耗电；打开设置或退出触控板即停止。遇到起步迟滞时可开启。</string>
+    <string name="touch_dim">触控板中使用最低亮度</string>
+    <string name="touch_brightness_hint">打开设置或离开触控界面时，亮度恢复为系统控制。其他应用保持正常触控。</string>
+    <string name="touch_navigation">双指横滑前进／后退</string>
+    <string name="touch_navigation_hint">双指向右滑后退，向左滑前进，抬起时执行。作用于 Mac 当前应用；浏览器页面需有可前进或后退的记录。</string>
+    <string name="touch_pinch">双指捏合缩放</string>
+    <string name="touch_pinch_hint">两根手指同时张开放大、同时合拢缩小，逐档调整页面比例。单个触点不动时不缩放，以减少手掌误触。</string>
+    <string name="touch_reset">恢复手势与省电默认值</string>
+    <string name="touch_done">完成</string>
+    <string name="touch_cancel">取消</string>
+    <string name="touch_preview_description">触控区预览，可拖动区域或四角</string>
+    <string name="touch_slider_value">%1$s：%2$d%%</string>
+</resources>

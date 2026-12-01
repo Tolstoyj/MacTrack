@@ -53,6 +53,17 @@ DroidPad uses the standard Bluetooth HID protocol to register your Android devic
 
 ### Core Functionality
 
+- **Phone/tablet touch surface**: full screen or a movable, resizable area with
+  corner presets, rotation-aware positioning and window-only dimming.
+- **Browser gestures**: two-finger back/forward and conservative pinch-to-zoom
+  using Mac shortcuts.
+- **Optional idle latency protection**: keeps the connection active while the
+  touch surface is in use, for devices that lag after a pause. Uses more
+  Bluetooth power and is disabled by default.
+
+See [Touch surface on phones and tablets](docs/TOUCH_SURFACE.md) for setup,
+compatibility limits and validation details.
+
 - **Bluetooth HID Device**: Implements standard Bluetooth HID protocol for maximum compatibility
 - **Touchpad Controls**:
   - Single finger drag for cursor movement

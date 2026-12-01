@@ -11,12 +11,13 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.view.MotionEvent
+import java.io.PrintWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -46,6 +47,7 @@ import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -57,6 +59,9 @@ import com.dps.droidpadmacos.sensor.DeskMouseSensor
 import com.dps.droidpadmacos.settings.KeyboardLayout
 import com.dps.droidpadmacos.settings.KeyboardTheme
 import com.dps.droidpadmacos.touchpad.EnhancedGestureDetector
+import com.dps.droidpadmacos.touchpad.TabletMode
+import com.dps.droidpadmacos.touchpad.TabletTouchGate
+import com.dps.droidpadmacos.touchpad.TouchBounds
 import com.dps.droidpadmacos.ui.*
 import com.dps.droidpadmacos.ui.Dimens
 import com.dps.droidpadmacos.ui.theme.DroidPadMacOSTheme
@@ -86,12 +91,52 @@ class FullScreenTrackpadActivity : ComponentActivity() {
     private val prefs by lazy {
         getSharedPreferences("DroidPadSettings", Context.MODE_PRIVATE)
     }
+    private var tabletMode by mutableStateOf(TabletMode())
+    private var tabletModeActive by mutableStateOf(true)
+    private var editingTabletMode = false
+    private var activityResumed = false
+    private var windowFocused = false
+    private var padBounds = TouchBounds.EMPTY
+    private var tabletControlBounds = TouchBounds.EMPTY
+    private var tabletSurfaceBounds = TouchBounds.EMPTY
+    private val touchGate = TabletTouchGate()
+    private var tabletGestureDownTime = 0L
 
-    // Permission launcher for WRITE_SETTINGS
-    private val writeSettingsLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        // Permission result handled - can try writing again if needed
+    private fun applyTabletBrightness() {
+        window.attributes = window.attributes.apply {
+            screenBrightness = tabletMode.brightnessOverride(
+                activityResumed, windowFocused, editingTabletMode || !tabletModeActive
+            )
+        }
+        viewModel.setIdleProtectionActive(tabletModeActive && tabletMode.idleLatencyProtection &&
+            activityResumed && windowFocused && !editingTabletMode)
+    }
+
+    private fun cancelCurrentTouch() {
+        val now = android.os.SystemClock.uptimeMillis()
+        val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        cancel.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+        try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+        touchGate.reset()
+        tabletGestureDownTime = 0L
+        viewModel.sendMouseButtonRelease()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        windowFocused = hasFocus
+        applyTabletBrightness()
+        if (!hasFocus) cancelCurrentTouch()
+    }
+
+    override fun dump(prefix: String, fd: java.io.FileDescriptor?, writer: PrintWriter, args: Array<out String>?) {
+        super.dump(prefix, fd, writer, args)
+        writer.println("${prefix}TabletMode active=$tabletModeActive editing=$editingTabletMode resumed=$activityResumed focused=$windowFocused brightness=${window.attributes.screenBrightness}")
+        writer.println("${prefix}TabletMode settings=$tabletMode bounds=$padBounds controls=$tabletControlBounds")
+        writer.println("${prefix}TabletMode surface=$tabletSurfaceBounds")
+        writer.println("${prefix}TabletMode forwarded=${touchGate.forwardedEvents} ignored=${touchGate.ignoredEvents} canceled=${touchGate.canceledGestures} filtered=${touchGate.filteredEvents} rawPointers=${touchGate.lastRawPointerCount} dispatchedPointers=${touchGate.lastDispatchedPointerCount}")
+        writer.println("${prefix}${viewModel.browserGestureDiagnostics()}")
+        writer.println("${prefix}${viewModel.idleLatencyDiagnostics()}")
     }
 
     companion object {
@@ -100,64 +145,63 @@ class FullScreenTrackpadActivity : ComponentActivity() {
         private const val PREF_DESK_MOUSE_ENABLED = "desk_mouse_enabled"
     }
 
-    /**
-     * Checks if app has permission to write system settings.
-     * For Android M+, this requires runtime permission via Settings.
-     */
-    private fun canWriteSystemSettings(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Settings.System.canWrite(this)
-        } else {
-            // For older versions, assume permission is available if declared in manifest
-            true
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+            // Deliver touch samples as they arrive instead of waiting for the next display frame.
+            window.decorView.requestUnbufferedDispatch(event)
         }
-    }
-
-    /**
-     * Requests WRITE_SETTINGS permission by opening system settings.
-     */
-    private fun requestWriteSettingsPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
-                data = android.net.Uri.parse("package:$packageName")
+        if (tabletModeActive && !editingTabletMode) {
+            val action = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> TabletTouchGate.Action.DOWN
+                MotionEvent.ACTION_MOVE -> TabletTouchGate.Action.MOVE
+                MotionEvent.ACTION_POINTER_DOWN -> TabletTouchGate.Action.POINTER_DOWN
+                MotionEvent.ACTION_POINTER_UP -> TabletTouchGate.Action.POINTER_UP
+                MotionEvent.ACTION_UP -> TabletTouchGate.Action.UP
+                MotionEvent.ACTION_CANCEL -> TabletTouchGate.Action.CANCEL
+                else -> return super.dispatchTouchEvent(event)
             }
-            writeSettingsLauncher.launch(intent)
-        }
-    }
-
-    /**
-     * Safely sets system brightness with permission check.
-     * Falls back to window-only brightness if system permission is not available.
-     */
-    private fun setBrightnessSafely(brightness: Float) {
-        // Always apply to current window (doesn't require system permission)
-        window?.let { window ->
-            val layoutParams = window.attributes
-            layoutParams.screenBrightness = brightness.coerceIn(0f, 1f)
-            window.attributes = layoutParams
-        }
-
-        // Try to set system brightness if permission is available
-        if (canWriteSystemSettings()) {
-            try {
-                Settings.System.putInt(
-                    contentResolver,
-                    Settings.System.SCREEN_BRIGHTNESS,
-                    (brightness * 255).toInt().coerceIn(0, 255)
-                )
-            } catch (e: SecurityException) {
-                android.util.Log.w("FullScreenTrackpad", "No permission to write system brightness: ${e.message}")
-            } catch (e: Exception) {
-                android.util.Log.w("FullScreenTrackpad", "Failed to write system brightness: ${e.message}")
+            val points = (0 until event.pointerCount).map {
+                TabletTouchGate.Point(event.getPointerId(it), event.getX(it), event.getY(it))
             }
-        } else {
-            // Permission not available - window brightness is already set above
-            android.util.Log.d("FullScreenTrackpad", "WRITE_SETTINGS permission not granted, using window brightness only")
+            val dispatch = touchGate.evaluate(action, event.getPointerId(event.actionIndex),
+                points, padBounds, tabletControlBounds) ?: return true
+            if (dispatch.action == TabletTouchGate.Action.DOWN) {
+                tabletGestureDownTime = event.eventTime
+                val point = points.first { it.id == dispatch.actionPointerId }
+                if (padBounds.contains(point.x, point.y)) viewModel.warmUpMouseConnection()
+            }
+            val properties = Array(dispatch.pointerIds.size) { MotionEvent.PointerProperties() }
+            val coordinates = Array(dispatch.pointerIds.size) { MotionEvent.PointerCoords() }
+            dispatch.pointerIds.forEachIndexed { index, id ->
+                val originalIndex = event.findPointerIndex(id)
+                event.getPointerProperties(originalIndex, properties[index])
+                event.getPointerCoords(originalIndex, coordinates[index])
+            }
+            val actionIndex = dispatch.pointerIds.indexOf(dispatch.actionPointerId)
+            val filteredAction = when (dispatch.action) {
+                TabletTouchGate.Action.DOWN -> MotionEvent.ACTION_DOWN
+                TabletTouchGate.Action.MOVE -> MotionEvent.ACTION_MOVE
+                TabletTouchGate.Action.UP -> MotionEvent.ACTION_UP
+                TabletTouchGate.Action.CANCEL -> MotionEvent.ACTION_CANCEL
+                TabletTouchGate.Action.POINTER_DOWN -> MotionEvent.ACTION_POINTER_DOWN or
+                    (actionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                TabletTouchGate.Action.POINTER_UP -> MotionEvent.ACTION_POINTER_UP or
+                    (actionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+            }
+            val filtered = MotionEvent.obtain(tabletGestureDownTime, event.eventTime, filteredAction,
+                properties.size, properties, coordinates, event.metaState, event.buttonState,
+                event.xPrecision, event.yPrecision, event.deviceId, event.edgeFlags, event.source, event.flags)
+            try { super.dispatchTouchEvent(filtered) } finally { filtered.recycle() }
+            if (dispatch.action == TabletTouchGate.Action.CANCEL) viewModel.sendMouseButtonRelease()
+            return true
         }
+        return super.dispatchTouchEvent(event)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        tabletMode = loadTabletMode(prefs, resources.configuration.smallestScreenWidthDp)
+        tabletModeActive = savedInstanceState?.getBoolean("tablet_mode_active", true) ?: true
 
         // Make full screen and keep screen on using modern WindowInsets APIs
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -197,6 +241,34 @@ class FullScreenTrackpadActivity : ComponentActivity() {
                     },
                     onDeskMouseEnabledChanged = { enabled ->
                         prefs.edit().putBoolean(PREF_DESK_MOUSE_ENABLED, enabled).apply()
+                    },
+                    tabletMode = tabletMode,
+                    tabletModeActive = tabletModeActive,
+                    onTabletModeChange = {
+                        cancelCurrentTouch()
+                        tabletMode = it
+                        saveTabletMode(prefs, it)
+                        applyTabletBrightness()
+                    },
+                    onTabletModeActiveChange = {
+                        cancelCurrentTouch()
+                        tabletModeActive = it
+                        applyTabletBrightness()
+                    },
+                    onTabletEditingChange = {
+                        editingTabletMode = it
+                        applyTabletBrightness()
+                    },
+                    onTabletBoundsChange = { pad, controls, surface ->
+                        if (padBounds != pad || tabletControlBounds != controls) cancelCurrentTouch()
+                        padBounds = pad
+                        tabletControlBounds = controls
+                        tabletSurfaceBounds = surface
+                    },
+                    onDesktop = {
+                        cancelCurrentTouch()
+                        startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
                 )
             }
@@ -285,7 +357,15 @@ class FullScreenTrackpadActivity : ComponentActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("tablet_mode_active", tabletModeActive)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onPause() {
+        activityResumed = false
+        applyTabletBrightness()
+        cancelCurrentTouch()
         super.onPause()
         // Stop sensors when going to background
         airMouseSensor?.stop()
@@ -294,16 +374,19 @@ class FullScreenTrackpadActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        applyTabletBrightness()
         // Restart sensors if they were enabled
-        if (isAirMouseEnabled) {
+        if (isAirMouseEnabled && !tabletModeActive) {
             airMouseSensor?.start()
         }
-        if (isDeskMouseEnabled) {
+        if (isDeskMouseEnabled && !tabletModeActive) {
             deskMouseSensor?.start()
         }
     }
 
     override fun onDestroy() {
+        viewModel.setIdleProtectionActive(false)
         super.onDestroy()
         airMouseSensor?.stop()
         deskMouseSensor?.stop()
@@ -1296,7 +1379,14 @@ fun FullScreenTrackpad(
     initialDeskMouseEnabled: Boolean = false,
     onBackgroundModeChanged: (Int) -> Unit = {},
     onAirMouseEnabledChanged: (Boolean) -> Unit = {},
-    onDeskMouseEnabledChanged: (Boolean) -> Unit = {}
+    onDeskMouseEnabledChanged: (Boolean) -> Unit = {},
+    tabletMode: TabletMode = TabletMode(),
+    tabletModeActive: Boolean = true,
+    onTabletModeChange: (TabletMode) -> Unit = {},
+    onTabletModeActiveChange: (Boolean) -> Unit = {},
+    onTabletEditingChange: (Boolean) -> Unit = {},
+    onTabletBoundsChange: (TouchBounds, TouchBounds, TouchBounds) -> Unit = { _, _, _ -> },
+    onDesktop: () -> Unit = onBackPress
 ) {
     // Load context and preferences first
     val context = LocalContext.current
@@ -1308,6 +1398,16 @@ fun FullScreenTrackpad(
     var backgroundMode by remember { mutableStateOf(initialBackgroundMode) }
     var showAirMouseScreen by remember { mutableStateOf(false) }
     var showDeskMouseScreen by remember { mutableStateOf(false) }
+    LaunchedEffect(tabletModeActive) {
+        if (tabletModeActive) {
+            airMouseEnabled = false
+            deskMouseEnabled = false
+            airMouseSensor?.stop()
+            deskMouseSensor?.stop()
+            onAirMouseToggle(false)
+            onDeskMouseToggle(false)
+        }
+    }
     var gestureInfo by remember { mutableStateOf("") }
     var showInfo by remember { mutableStateOf(false) }
 
@@ -1430,7 +1530,9 @@ fun FullScreenTrackpad(
         }
     }
 
-    val gestureDetector = remember(trackpadSensitivity, scrollSpeed, haptic) {
+    val touchDensity = LocalDensity.current.density
+    val gestureDetector = remember(trackpadSensitivity, scrollSpeed, haptic, touchDensity,
+                                  tabletMode.twoFingerNavigation, tabletMode.pinchZoom) {
         EnhancedGestureDetector(
             onMove = { deltaX, deltaY ->
                 // Apply sensitivity setting
@@ -1473,7 +1575,7 @@ fun FullScreenTrackpad(
                 // Reserved for future use
             },
             onPinchZoom = { scale ->
-                // Pinch zoom gesture
+                if (tabletMode.pinchZoom) viewModel.sendBrowserZoom(scale > 1f)
             },
             onDragStart = {
                 // Press and hold left button for dragging
@@ -1482,7 +1584,18 @@ fun FullScreenTrackpad(
             onDragEnd = {
                 // Release left button when drag ends
                 viewModel.sendMouseButtonRelease()
-            }
+            },
+            // Natural page direction: move the page right to return to history.
+            onTwoFingerSwipeRight = {
+                viewModel.sendBrowserBack()
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            },
+            onTwoFingerSwipeLeft = {
+                viewModel.sendBrowserForward()
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            },
+            twoFingerNavigationEnabled = tabletMode.twoFingerNavigation,
+            touchDensity = touchDensity
         )
     }
 
@@ -1491,6 +1604,21 @@ fun FullScreenTrackpad(
         onDispose {
             gestureDetector.reset()
         }
+    }
+
+    if (tabletModeActive) {
+        val connection by viewModel.connectionState.collectAsState()
+        TabletTrackpad(
+            mode = tabletMode,
+            detector = gestureDetector,
+            connected = connection is com.dps.droidpadmacos.bluetooth.BluetoothHidService.ConnectionState.Connected,
+            onModeChange = onTabletModeChange,
+            onEditingChange = onTabletEditingChange,
+            onBoundsChange = onTabletBoundsChange,
+            onDesktop = onDesktop,
+            onClassic = { onTabletModeActiveChange(false) }
+        )
+        return
     }
 
     // Auto-hide info removed - silent mode
@@ -2180,6 +2308,10 @@ fun FullScreenTrackpad(
                 GestureGuideItem("3⬅➡", "Spaces")
             }
         }
+    }
+
+    Box(Modifier.fillMaxSize().statusBarsPadding().padding(top = 8.dp), contentAlignment = Alignment.TopCenter) {
+        TextButton(onClick = { onTabletModeActiveChange(true) }) { Text(stringResource(R.string.touch_surface_mode)) }
     }
 
     // Layout Selector Item for the switcher modal (moved inside function for scope access)

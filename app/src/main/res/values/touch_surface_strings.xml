@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="touch_surface_mode">Touch surface</string>
+    <string name="touch_area">Touch area</string>
+    <string name="touch_connected">Connected</string>
+    <string name="touch_disconnected">Disconnected</string>
+    <string name="touch_settings">Area settings</string>
+    <string name="touch_full_controls">Full controls</string>
+    <string name="touch_home">Home</string>
+    <string name="touch_settings_title">Touch area, gestures and power</string>
+    <string name="touch_area_tab">Touch area</string>
+    <string name="touch_power_tab">Gestures and power</string>
+    <string name="touch_area_intro">On tablets, place the area in a corner and rest your palm on the desk. On phones, use the full screen. Every preset can be adjusted.</string>
+    <string name="touch_full_screen">Full screen</string>
+    <string name="touch_center">Center</string>
+    <string name="touch_top_left">Top left</string>
+    <string name="touch_top_right">Top right</string>
+    <string name="touch_bottom_left">Bottom left</string>
+    <string name="touch_bottom_right">Bottom right</string>
+    <string name="touch_edit_hint">Drag the blue area to move it. Drag a corner to resize it.</string>
+    <string name="touch_fullscreen_hint">The full touch surface is active. Controls and system navigation edges remain available.</string>
+    <string name="touch_restrict">Use only the selected area</string>
+    <string name="touch_width">Width</string>
+    <string name="touch_height">Height</string>
+    <string name="touch_horizontal">Horizontal position (left → right)</string>
+    <string name="touch_vertical">Vertical position (top → bottom)</string>
+    <string name="touch_rotation_hint">The area follows the visible screen when rotated: bottom right stays bottom right. Its size scales with the available space. System rotation lock is respected.</string>
+    <string name="touch_filter_hint">Contacts starting outside the area are ignored. Moving an active finger out ends the gesture. Device palm rejection can still suppress touches before they reach the app.</string>
+    <string name="touch_recommended">Recommended area</string>
+    <string name="touch_reduce_idle">Reduce delay after idle</string>
+    <string name="touch_idle_hint">Keep the connection active to reduce the wait after a pause. Uses more Bluetooth power; stops in settings or when leaving the touch surface. Enable if your device has this delay.</string>
+    <string name="touch_dim">Use minimum brightness in the touch surface</string>
+    <string name="touch_brightness_hint">Brightness returns to system control in settings or when leaving this screen. Other apps keep their normal touch behavior.</string>
+    <string name="touch_navigation">Two-finger back / forward</string>
+    <string name="touch_navigation_hint">Swipe right to go back, left to go forward; commits on release. Sends Mac shortcuts to the active app. Browser history must be available.</string>
+    <string name="touch_pinch">Two-finger pinch zoom</string>
+    <string name="touch_pinch_hint">Move both fingers apart or together to change page zoom in steps. A stationary contact does not trigger zoom, reducing accidental palm gestures.</string>
+    <string name="touch_reset">Reset gestures and power options</string>
+    <string name="touch_done">Done</string>
+    <string name="touch_cancel">Cancel</string>
+    <string name="touch_preview_description">Touch area preview. Drag the area or its corners.</string>
+    <string name="touch_slider_value">%1$s: %2$d%%</string>
+</resources>

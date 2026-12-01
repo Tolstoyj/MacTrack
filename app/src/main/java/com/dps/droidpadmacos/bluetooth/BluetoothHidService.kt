@@ -15,6 +15,8 @@ import com.dps.droidpadmacos.util.Logger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @SuppressLint("MissingPermission")
 class BluetoothHidService private constructor(private val context: Context) {
@@ -22,8 +24,10 @@ class BluetoothHidService private constructor(private val context: Context) {
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
 
-    private var hidDevice: BluetoothHidDevice? = null
-    private var connectedDevice: BluetoothDevice? = null
+    @Volatile private var hidDevice: BluetoothHidDevice? = null
+    @Volatile private var connectedDevice: BluetoothDevice? = null
+    private val keyboardMutex = Mutex()
+    private val mouseReporter = IdleMouseReporter(android.os.SystemClock::uptimeMillis, ::transmitMouseReport)
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -51,6 +55,7 @@ class BluetoothHidService private constructor(private val context: Context) {
             if (registered) {
                 _connectionState.value = ConnectionState.Registered
             } else {
+                mouseReporter.setConnected(false)
                 _connectionState.value = ConnectionState.Disconnected
                 connectedDevice = null
             }
@@ -62,6 +67,7 @@ class BluetoothHidService private constructor(private val context: Context) {
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     connectedDevice = device
+                    mouseReporter.setConnected(device != null)
                     _connectionState.value = ConnectionState.Connected(
                         device?.name ?: "Unknown",
                         device?.address ?: ""
@@ -71,6 +77,7 @@ class BluetoothHidService private constructor(private val context: Context) {
                     _connectionState.value = ConnectionState.Connecting
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    mouseReporter.setConnected(false)
                     connectedDevice = null
                     if (_isRegistered.value) {
                         _connectionState.value = ConnectionState.Registered
@@ -99,6 +106,7 @@ class BluetoothHidService private constructor(private val context: Context) {
 
         override fun onVirtualCableUnplug(device: BluetoothDevice?) {
             Logger.d(TAG, "onVirtualCableUnplug: device=${device?.name}")
+            mouseReporter.setConnected(false)
             connectedDevice = null
             _connectionState.value = if (_isRegistered.value) {
                 ConnectionState.Registered
@@ -120,8 +128,12 @@ class BluetoothHidService private constructor(private val context: Context) {
         override fun onServiceDisconnected(profile: Int) {
             Logger.d(TAG, "HID Device profile disconnected")
             if (profile == BluetoothProfile.HID_DEVICE) {
+                mouseReporter.setConnected(false)
+                connectedDevice = null
                 hidDevice = null
                 _isProfileReady.value = false
+                _isRegistered.value = false
+                _connectionState.value = ConnectionState.Disconnected
             }
         }
     }
@@ -254,6 +266,7 @@ class BluetoothHidService private constructor(private val context: Context) {
     }
 
     fun unregisterHidDevice() {
+        mouseReporter.setConnected(false)
         if (!hasBluetoothConnectPermission()) {
             return
         }
@@ -298,10 +311,18 @@ class BluetoothHidService private constructor(private val context: Context) {
         if (!hasBluetoothConnectPermission()) {
             return
         }
+        mouseReporter.setConnected(false)
         hidDevice?.disconnect(device)
     }
 
-    fun sendMouseReport(buttons: Byte, x: Byte, y: Byte, wheel: Byte): Boolean {
+    fun sendMouseReport(buttons: Byte, x: Byte, y: Byte, wheel: Byte): Boolean =
+        mouseReporter.send(buttons, x, y, wheel)
+
+    fun sendIdleMouseReport(): Boolean = mouseReporter.sendIfIdle()
+
+    fun mouseReportDiagnostics(): String = mouseReporter.diagnostics()
+
+    private fun transmitMouseReport(buttons: Byte, x: Byte, y: Byte, wheel: Byte): Boolean {
         if (!hasBluetoothConnectPermission()) {
             return false
         }
@@ -326,7 +347,12 @@ class BluetoothHidService private constructor(private val context: Context) {
             Logger.d(TAG, "Sending mouse report - X: $x, Y: $y, Buttons: $buttons, Wheel: $wheel, Report array: ${report.contentToString()}")
         }
 
-        return hid.sendReport(device, HidConstants.REPORT_ID_MOUSE.toInt(), report)
+        return try {
+            hid.sendReport(device, HidConstants.REPORT_ID_MOUSE.toInt(), report)
+        } catch (e: RuntimeException) {
+            // A Bluetooth teardown/permission change must not crash the UI timer.
+            false
+        }
     }
 
     fun sendKeyboardReport(modifiers: Byte, key1: Byte = 0, key2: Byte = 0, key3: Byte = 0, key4: Byte = 0, key5: Byte = 0, key6: Byte = 0): Boolean {
@@ -358,27 +384,23 @@ class BluetoothHidService private constructor(private val context: Context) {
         return hid.sendReport(device, HidConstants.REPORT_ID_KEYBOARD.toInt(), report)
     }
 
-    suspend fun sendKeyPress(modifiers: Byte, keyCode: Byte) {
+    suspend fun sendKeyPress(modifiers: Byte, keyCode: Byte): Boolean = keyboardMutex.withLock {
         Logger.d(TAG, "sendKeyPress - Modifiers: ${modifiers.toInt()}, Key: ${keyCode.toInt()}")
 
         // Press (modifiers + key)
         val pressResult = sendKeyboardReport(modifiers, keyCode)
         Logger.d(TAG, "Key press result: $pressResult")
 
-        // Small delay
-        kotlinx.coroutines.delay(100)
-
-        // Release (all zeros)
-        val releaseResult = sendKeyboardReport(
-            HidConstants.MOD_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE
-        )
-        Logger.d(TAG, "Key release result: $releaseResult")
+        var releaseResult = false
+        try {
+            if (pressResult) kotlinx.coroutines.delay(100)
+        } finally {
+            // Complete each shortcut before the next pinch step or navigation.
+            // Also release Cmd if the caller's coroutine is cancelled.
+            releaseResult = sendKeyboardReport(HidConstants.MOD_NONE, HidConstants.KEY_NONE)
+            Logger.d(TAG, "Key release result: $releaseResult")
+        }
+        pressResult && releaseResult
     }
 
     fun sendConsumerReport(controlBits: Byte): Boolean {
