@@ -1,5 +1,9 @@
 package com.dps.droidpadmacos
 
+import android.content.Intent
+import android.provider.Settings
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.ui.platform.LocalContext
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Bundle
@@ -15,6 +19,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +44,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
         prefs = getSharedPreferences("DroidPadSettings", Context.MODE_PRIVATE)
 
@@ -71,19 +82,21 @@ fun SettingsScreen(
     var touchFxEnabled by remember { mutableStateOf(prefs.getBoolean("touch_fx_enabled", true)) }
     var touchFxStyle by remember { mutableStateOf(prefs.getInt("touch_fx_style", 1)) }
 
-    val backgroundBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF0A0F16),
-                Color(0xFF0F1621)
-            )
-        )
-    }
+    var keyboardScale by remember { mutableFloatStateOf(prefs.getFloat("keyboard_scale", 1.0f)) }
+    var showKeyboardHints by remember { mutableStateOf(prefs.getBoolean("show_keyboard_hints", true)) }
+    var naturalScroll by remember { mutableStateOf(prefs.getBoolean("natural_scrolling", true)) }
+    var tapClick by remember { mutableStateOf(prefs.getBoolean("tap_to_click", true)) }
+    var twoFingerClick by remember { mutableStateOf(prefs.getBoolean("two_finger_right_click", true)) }
+    var airSensitivity by remember { mutableFloatStateOf(prefs.getFloat("air_mouse_sensitivity", 1.5f)) }
+    var deskSensitivity by remember { mutableFloatStateOf(prefs.getFloat("desk_mouse_sensitivity", 2500f)) }
+    var opacity by remember { mutableFloatStateOf(prefs.getFloat("ui_opacity", 0.95f)) }
+
+    val context = LocalContext.current
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(backgroundBrush)
+            .background(MaterialTheme.colorScheme.background)
     ) {
         Column(
             modifier = Modifier
@@ -117,10 +130,10 @@ fun SettingsScreen(
                 modifier = Modifier
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // UI Appearance Settings
-                SettingsSection(title = "UI Appearance") {
+                SettingsSection(title = "Trackpad display") {
                     SwitchSetting(
                         title = "Hide All UI Overlays",
                         description = "Hide all buttons and overlays in trackpad mode for a clean interface",
@@ -216,7 +229,7 @@ fun SettingsScreen(
 
                     SwitchSetting(
                         title = "Four Finger Gestures",
-                        description = "Enable advanced multi-finger gestures",
+                        description = "Swipe left or right with four fingers to switch spaces",
                         checked = enableFourFingerGestures,
                         onCheckedChange = {
                             enableFourFingerGestures = it
@@ -265,31 +278,34 @@ fun SettingsScreen(
 
                     SliderSetting(
                         title = "Keyboard Size",
-                        value = prefs.getFloat("keyboard_scale", 1.0f),
+                        value = keyboardScale,
                         onValueChange = {
+                            keyboardScale = it
                             prefs.edit().putFloat("keyboard_scale", it).apply()
                         },
                         valueRange = 0.6f..1.4f,
-                        displayValue = String.format("%.0f%%", prefs.getFloat("keyboard_scale", 1.0f) * 100)
+                        displayValue = String.format("%.0f%%", keyboardScale * 100)
                     )
 
                     SwitchSetting(
                         title = "Show Key Hints",
                         description = "Display secondary key labels",
-                        checked = prefs.getBoolean("show_keyboard_hints", true),
+                        checked = showKeyboardHints,
                         onCheckedChange = {
+                            showKeyboardHints = it
                             prefs.edit().putBoolean("show_keyboard_hints", it).apply()
                         }
                     )
                 }
 
                 // Advanced Trackpad Settings
-                SettingsSection(title = "Advanced Trackpad") {
+                SettingsSection(title = "Pointer and scrolling") {
                     SwitchSetting(
                         title = "Natural Scrolling",
                         description = "Scroll direction follows finger movement",
-                        checked = prefs.getBoolean("natural_scrolling", true),
+                        checked = naturalScroll,
                         onCheckedChange = {
+                            naturalScroll = it
                             prefs.edit().putBoolean("natural_scrolling", it).apply()
                         }
                     )
@@ -297,8 +313,9 @@ fun SettingsScreen(
                     SwitchSetting(
                         title = "Tap to Click",
                         description = "Single tap performs a click",
-                        checked = prefs.getBoolean("tap_to_click", true),
+                        checked = tapClick,
                         onCheckedChange = {
+                            tapClick = it
                             prefs.edit().putBoolean("tap_to_click", it).apply()
                         }
                     )
@@ -306,45 +323,49 @@ fun SettingsScreen(
                     SwitchSetting(
                         title = "Two-Finger Right Click",
                         description = "Tap with two fingers for right click",
-                        checked = prefs.getBoolean("two_finger_right_click", true),
+                        checked = twoFingerClick,
                         onCheckedChange = {
+                            twoFingerClick = it
                             prefs.edit().putBoolean("two_finger_right_click", it).apply()
                         }
                     )
 
                     SliderSetting(
                         title = "Air Mouse Sensitivity",
-                        value = prefs.getFloat("air_mouse_sensitivity", 1.5f),
+                        value = airSensitivity,
                         onValueChange = {
+                            airSensitivity = it
                             prefs.edit().putFloat("air_mouse_sensitivity", it).apply()
                         },
                         valueRange = 0.5f..5.0f,
-                        displayValue = String.format("%.1fx", prefs.getFloat("air_mouse_sensitivity", 1.5f))
+                        displayValue = String.format("%.1fx", airSensitivity)
                     )
 
                     SliderSetting(
                         title = "Desk Mouse Sensitivity",
-                        value = prefs.getFloat("desk_mouse_sensitivity", 2500f),
+                        value = deskSensitivity,
                         onValueChange = {
+                            deskSensitivity = it
                             prefs.edit().putFloat("desk_mouse_sensitivity", it).apply()
                         },
                         valueRange = 1000f..5000f,
-                        displayValue = String.format("%.0f", prefs.getFloat("desk_mouse_sensitivity", 2500f))
+                        displayValue = String.format("%.0f", deskSensitivity)
                     )
                 }
 
                 // Haptic & Visual Feedback
-                SettingsSection(title = "Feedback & Appearance") {
+                SettingsSection(title = "Touch effects") {
                     HapticIntensitySetting(prefs = prefs)
 
                     SliderSetting(
                         title = "UI Opacity",
-                        value = prefs.getFloat("ui_opacity", 0.95f),
+                        value = opacity,
                         onValueChange = {
+                            opacity = it
                             prefs.edit().putFloat("ui_opacity", it).apply()
                         },
                         valueRange = 0.5f..1.0f,
-                        displayValue = String.format("%.0f%%", prefs.getFloat("ui_opacity", 0.95f) * 100)
+                        displayValue = String.format("%.0f%%", opacity * 100)
                     )
 
                     SwitchSetting(
@@ -369,7 +390,15 @@ fun SettingsScreen(
                 }
 
                 // System Settings
-                SettingsSection(title = "System") {
+                SettingsSection(title = "Connection and power") {
+                    TextButton(onClick = {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.fromParts("package", context.packageName, null))
+                        context.startActivity(intent)
+                    }) {
+                        Text("App permissions and battery settings")
+                    }
+
                     SwitchSetting(
                         title = "Keep Screen On",
                         description = "Prevent screen timeout in trackpad mode",
@@ -391,24 +420,14 @@ fun SettingsScreen(
                     )
                 }
 
+                TextButton(onClick = { context.startActivity(Intent(context, HelpActivity::class.java)) },
+                    modifier = Modifier.fillMaxWidth()) { Text("DroidPad guide") }
+
                 // Reset Settings Button
                 OutlinedButton(
                     onClick = {
                         prefs.edit().clear().apply()
-                        hideUIOverlay = false
-                        showGestureGuide = true
-                        showConnectionStatus = true
-                        enableHapticFeedback = true
-                        enableSoundFeedback = false
-                        backgroundMode = 0
-                        trackpadSensitivity = 1.0f
-                        scrollSpeed = 1.0f
-                        enableThreeFingerGestures = true
-                        enableFourFingerGestures = true
-                        enablePinchZoom = true
-                        autoReconnect = true
-                        keepScreenOn = true
-                        minimalistMode = false
+                        (context as? ComponentActivity)?.recreate()
                     },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -431,30 +450,20 @@ fun SettingsSection(
     title: String,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Column {
-        Text(
-            text = title,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 10.dp)
-        )
-
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
-            tonalElevation = 0.dp,
-            shadowElevation = 0.dp,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                content()
+    var expanded by rememberSaveable(title) { mutableStateOf(title == "Trackpad") }
+    Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
+        Column {
+            Surface(onClick = { expanded = !expanded }, color = MaterialTheme.colorScheme.surface) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold)
+                    Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        if (expanded) "Collapse" else "Expand")
+                }
             }
+            if (expanded) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp), content = content)
         }
     }
 }
@@ -470,6 +479,7 @@ fun SwitchSetting(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -494,12 +504,12 @@ fun SwitchSetting(
 
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                 checkedTrackColor = MaterialTheme.colorScheme.primary,
-                uncheckedThumbColor = MaterialTheme.colorScheme.surfaceVariant,
+                uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant
             )
         )

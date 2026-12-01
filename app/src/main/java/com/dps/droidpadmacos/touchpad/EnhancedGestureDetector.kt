@@ -31,17 +31,13 @@ class EnhancedGestureDetector(
     private var isMoving = false
     private var touchStartTime = 0L
     private var initialPointerCount = 0
-    private var isScrolling = false
-    private var lastScrollY = 0f
+    private val twoFingers = TwoFingerMotion(onScroll, onPinchZoom)
     private var isGesturing = false
     private var isDragging = false  // Track if we're in drag mode
 
     // For three/four finger gestures
     private var gestureStartX = 0f
     private var gestureStartY = 0f
-
-    // For pinch zoom
-    private var initialDistance = 0f
 
     // Handler for drag timer
     private val handler = Handler(Looper.getMainLooper())
@@ -89,10 +85,9 @@ class EnhancedGestureDetector(
         lastY = event.y
         touchStartX = event.x
         touchStartY = event.y
-        touchStartTime = System.currentTimeMillis()
+        touchStartTime = event.eventTime
         initialPointerCount = 1
         isMoving = false
-        isScrolling = false
         isGesturing = false
         isDragging = false
 
@@ -107,23 +102,21 @@ class EnhancedGestureDetector(
         when (event.pointerCount) {
             2 -> {
                 initialPointerCount = 2
-                isScrolling = false
-                lastScrollY = calculateAverageY(event)
-                touchStartTime = System.currentTimeMillis()
-                initialDistance = calculateDistance(event)
+                twoFingers.start(calculateAverageX(event), calculateAverageY(event), calculateDistance(event))
+                touchStartTime = event.eventTime
             }
             3 -> {
                 initialPointerCount = 3
                 isGesturing = false
                 gestureStartX = calculateAverageX(event)
                 gestureStartY = calculateAverageY(event)
-                touchStartTime = System.currentTimeMillis()
+                touchStartTime = event.eventTime
             }
             4 -> {
                 initialPointerCount = 4
                 isGesturing = false
                 gestureStartX = calculateAverageX(event)
-                touchStartTime = System.currentTimeMillis()
+                touchStartTime = event.eventTime
             }
         }
     }
@@ -175,27 +168,7 @@ class EnhancedGestureDetector(
     private fun handleTwoFingerMove(event: MotionEvent) {
         if (initialPointerCount != 2 || event.pointerCount < 2) return
 
-        // Check for pinch zoom
-        val currentDistance = calculateDistance(event)
-        val distanceDelta = currentDistance - initialDistance
-
-        if (abs(distanceDelta) > 20) {
-            val scale = currentDistance / initialDistance
-            onPinchZoom(scale)
-            initialDistance = currentDistance
-        } else {
-            // Scroll
-            val currentY = calculateAverageY(event)
-            val deltaY = (currentY - lastScrollY) * scrollSensitivity
-
-            if (abs(deltaY) > 5) {
-                isScrolling = true
-                // Natural scrolling like macOS
-                onScroll((-deltaY / 10).roundToInt())
-            }
-
-            lastScrollY = currentY
-        }
+        twoFingers.move(calculateAverageX(event), calculateAverageY(event), calculateDistance(event), scrollSensitivity)
     }
 
     private fun handleThreeFingerMove(event: MotionEvent) {
@@ -251,7 +224,7 @@ class EnhancedGestureDetector(
     }
 
     private fun handleActionUp(event: MotionEvent) {
-        val touchDuration = System.currentTimeMillis() - touchStartTime
+        val touchDuration = event.eventTime - touchStartTime
         val isQuickTap = touchDuration < tapTimeThreshold
 
         when (event.actionMasked) {
@@ -268,7 +241,7 @@ class EnhancedGestureDetector(
                 if (initialPointerCount == 1 && !isMoving && isQuickTap) {
                     // Single tap - left click
                     onLeftClick()
-                } else if (initialPointerCount == 2 && !isScrolling && isQuickTap) {
+                } else if (initialPointerCount == 2 && twoFingers.tapEligible && isQuickTap) {
                     // Two-finger tap - right click
                     onRightClick()
                 } else if (initialPointerCount == 3 && !isGesturing && isQuickTap) {
@@ -316,7 +289,6 @@ class EnhancedGestureDetector(
         handler.removeCallbacks(dragTimer)
 
         isMoving = false
-        isScrolling = false
         isGesturing = false
         isDragging = false
         initialPointerCount = 0

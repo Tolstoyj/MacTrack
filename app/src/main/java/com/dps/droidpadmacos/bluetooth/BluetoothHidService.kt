@@ -15,6 +15,8 @@ import com.dps.droidpadmacos.util.Logger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @SuppressLint("MissingPermission")
 class BluetoothHidService private constructor(private val context: Context) {
@@ -24,6 +26,9 @@ class BluetoothHidService private constructor(private val context: Context) {
 
     private var hidDevice: BluetoothHidDevice? = null
     private var connectedDevice: BluetoothDevice? = null
+    private var requestingProfile = false
+    private val nearby = NearbyAnnouncement(bluetoothAdapter)
+    private val keyboardReports = Mutex()
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -49,8 +54,9 @@ class BluetoothHidService private constructor(private val context: Context) {
             _isRegistered.value = registered
 
             if (registered) {
-                _connectionState.value = ConnectionState.Registered
+                if (connectedDevice == null) _connectionState.value = ConnectionState.Registered
             } else {
+                nearby.stop()
                 _connectionState.value = ConnectionState.Disconnected
                 connectedDevice = null
             }
@@ -61,6 +67,7 @@ class BluetoothHidService private constructor(private val context: Context) {
 
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    nearby.stop()
                     connectedDevice = device
                     _connectionState.value = ConnectionState.Connected(
                         device?.name ?: "Unknown",
@@ -112,6 +119,7 @@ class BluetoothHidService private constructor(private val context: Context) {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
             Logger.d(TAG, "HID Device profile connected")
             if (profile == BluetoothProfile.HID_DEVICE) {
+                requestingProfile = false
                 hidDevice = proxy as BluetoothHidDevice
                 _isProfileReady.value = true
             }
@@ -120,7 +128,12 @@ class BluetoothHidService private constructor(private val context: Context) {
         override fun onServiceDisconnected(profile: Int) {
             Logger.d(TAG, "HID Device profile disconnected")
             if (profile == BluetoothProfile.HID_DEVICE) {
+                requestingProfile = false
+                nearby.stop()
+                connectedDevice = null
                 hidDevice = null
+                _isRegistered.value = false
+                _connectionState.value = ConnectionState.Disconnected
                 _isProfileReady.value = false
             }
         }
@@ -142,59 +155,38 @@ class BluetoothHidService private constructor(private val context: Context) {
         }
     }
 
-    fun initialize() {
-        try {
-            if (bluetoothAdapter == null) {
-                val errorMsg = "Bluetooth is not supported on this device"
-                Logger.e(TAG, errorMsg)
-                _connectionState.value = ConnectionState.Error(errorMsg)
-                return
-            }
-
-            if (!hasBluetoothConnectPermission()) {
-                return
-            }
-
-            if (!bluetoothAdapter.isEnabled) {
-                val errorMsg = "Bluetooth is currently disabled. Please enable it in Settings."
-                Logger.w(TAG, errorMsg)
-                _connectionState.value = ConnectionState.Error(errorMsg)
-                return
-            }
-
-            // Set the Bluetooth device name
-            try {
-                bluetoothAdapter.name = HidConstants.DEVICE_NAME
-                Logger.d(TAG, "Set Bluetooth name to: ${HidConstants.DEVICE_NAME}")
-            } catch (e: SecurityException) {
-                Logger.e(TAG, "Security exception while setting Bluetooth name - missing permissions?", e)
-                _connectionState.value = ConnectionState.Error("Bluetooth permissions required")
-                return
-            } catch (e: Exception) {
-                Logger.e(TAG, "Failed to set Bluetooth name", e)
-                // Non-critical - continue initialization
-            }
-
-            // Get HID Device profile with error handling
-            try {
-                val result = bluetoothAdapter.getProfileProxy(context, profileListener, BluetoothProfile.HID_DEVICE)
-                if (!result) {
-                    val errorMsg = "Failed to get Bluetooth HID profile"
-                    Logger.e(TAG, errorMsg)
-                    _connectionState.value = ConnectionState.Error(errorMsg)
-                }
-            } catch (e: SecurityException) {
-                Logger.e(TAG, "Security exception while getting HID profile", e)
-                _connectionState.value = ConnectionState.Error("Bluetooth permissions required")
-            } catch (e: Exception) {
-                Logger.e(TAG, "Unexpected error during HID profile initialization", e)
-                _connectionState.value = ConnectionState.Error("Failed to initialize Bluetooth: ${e.message}")
-            }
-        } catch (e: Exception) {
-            Logger.e(TAG, "Critical error during Bluetooth initialization", e)
-            _connectionState.value = ConnectionState.Error("Bluetooth initialization failed: ${e.message}")
-        }
+    fun reportError(message: String) {
+        if (connectedDevice == null) _connectionState.value = ConnectionState.Error(message)
     }
+
+    fun initialize(): Boolean {
+        if (!hasBluetoothConnectPermission()) return false
+        val adapter = bluetoothAdapter
+        if (adapter == null || !adapter.isEnabled) {
+            reportError(if (adapter == null) "This phone does not support Bluetooth." else "Turn on Bluetooth to connect to your Mac.")
+            return false
+        }
+        if (hidDevice != null || requestingProfile) return true
+        requestingProfile = try {
+            adapter.getProfileProxy(context, profileListener, BluetoothProfile.HID_DEVICE)
+        } catch (e: SecurityException) {
+            false
+        }
+        if (!requestingProfile) reportError("The Bluetooth input-device profile is unavailable. Check Bluetooth and try again.")
+        return requestingProfile
+    }
+
+    fun profileTimedOut() {
+        if (hidDevice == null) requestingProfile = false
+    }
+
+    fun announceNearby(remainingMillis: Long) {
+        if (!_isRegistered.value || connectedDevice != null || remainingMillis <= 0) return
+        if (_connectionState.value is ConnectionState.Error) _connectionState.value = ConnectionState.Registered
+        nearby.start(remainingMillis)
+    }
+
+    fun stopAnnouncement() = nearby.stop()
 
     fun registerHidDevice(): Boolean {
         return try {
@@ -210,6 +202,7 @@ class BluetoothHidService private constructor(private val context: Context) {
                 return false
             }
 
+            if (_isRegistered.value || _connectionState.value == ConnectionState.Registering) return true
             Logger.d(TAG, "Registering HID device...")
             _connectionState.value = ConnectionState.Registering
 
@@ -222,7 +215,7 @@ class BluetoothHidService private constructor(private val context: Context) {
                 sdpSettings,
                 null,
                 qosSettings,
-                { it.run() },
+                context.mainExecutor,
                 hidDeviceCallback
             )
 
@@ -258,6 +251,7 @@ class BluetoothHidService private constructor(private val context: Context) {
             return
         }
 
+        nearby.stop()
         hidDevice?.unregisterApp()
         _isRegistered.value = false
         _connectionState.value = ConnectionState.Disconnected
@@ -281,7 +275,10 @@ class BluetoothHidService private constructor(private val context: Context) {
             }
 
             Logger.d(TAG, "Attempting to connect to device: ${device.name} (${device.address})")
-            hidDev.connect(device)
+            _connectionState.value = ConnectionState.Connecting
+            val accepted = hidDev.connect(device)
+            if (!accepted) reportError("Could not reconnect. Open Bluetooth settings on your Mac and try again.")
+            accepted
         } catch (e: SecurityException) {
             Logger.e(TAG, "Security exception during connection - missing permissions?", e)
             _connectionState.value = ConnectionState.Error("Bluetooth permissions required")
@@ -358,27 +355,13 @@ class BluetoothHidService private constructor(private val context: Context) {
         return hid.sendReport(device, HidConstants.REPORT_ID_KEYBOARD.toInt(), report)
     }
 
-    suspend fun sendKeyPress(modifiers: Byte, keyCode: Byte) {
-        Logger.d(TAG, "sendKeyPress - Modifiers: ${modifiers.toInt()}, Key: ${keyCode.toInt()}")
-
-        // Press (modifiers + key)
-        val pressResult = sendKeyboardReport(modifiers, keyCode)
-        Logger.d(TAG, "Key press result: $pressResult")
-
-        // Small delay
-        kotlinx.coroutines.delay(100)
-
-        // Release (all zeros)
-        val releaseResult = sendKeyboardReport(
-            HidConstants.MOD_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE,
-            HidConstants.KEY_NONE
-        )
-        Logger.d(TAG, "Key release result: $releaseResult")
+    suspend fun sendKeyPress(modifiers: Byte, keyCode: Byte) = keyboardReports.withLock {
+        if (!sendKeyboardReport(modifiers, keyCode)) return@withLock
+        try {
+            kotlinx.coroutines.delay(45)
+        } finally {
+            sendKeyboardReport(HidConstants.MOD_NONE)
+        }
     }
 
     fun sendConsumerReport(controlBits: Byte): Boolean {
@@ -555,53 +538,9 @@ class BluetoothHidService private constructor(private val context: Context) {
         sendKeyPress(HidConstants.MOD_LEFT_CTRL, HidConstants.KEY_RIGHT_ARROW)
     }
 
-    fun makeDiscoverable() {
-        // The device needs to be discoverable for initial pairing
-        // This is typically done through system settings, but we can log it
-        Logger.d(TAG, "Device should be made discoverable through Bluetooth settings")
-    }
-
-    fun resetAndClearConnections(): Boolean {
-        try {
-            if (!hasBluetoothConnectPermission()) {
-                return false
-            }
-
-            Logger.d(TAG, "Resetting all connections...")
-
-            // First disconnect current device
-            connectedDevice?.let { device ->
-                Logger.d(TAG, "Disconnecting from: ${device.name}")
-                hidDevice?.disconnect(device)
-            }
-
-            // Unregister HID device
-            unregisterHidDevice()
-
-            // Wait a bit for unregistration
-            Thread.sleep(500)
-
-            // Try to unpair bonded devices (requires reflection on some Android versions)
-            val bondedDevices = bluetoothAdapter?.bondedDevices
-            bondedDevices?.forEach { device ->
-                try {
-                    Logger.d(TAG, "Attempting to remove bond with: ${device.name} (${device.address})")
-                    val removeBondMethod = device.javaClass.getMethod("removeBond")
-                    removeBondMethod.invoke(device)
-                } catch (e: Exception) {
-                    Logger.w(TAG, "Could not remove bond for ${device.name}: ${e.message}")
-                }
-            }
-
-            connectedDevice = null
-            _connectionState.value = ConnectionState.Disconnected
-
-            Logger.d(TAG, "Reset complete")
-            return true
-        } catch (e: Exception) {
-            Logger.e(TAG, "Error during reset", e)
-            return false
-        }
+    fun resetAndClearConnections() {
+        disconnect()
+        unregisterHidDevice()
     }
 
     fun cleanup() {

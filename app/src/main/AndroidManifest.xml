@@ -52,23 +52,11 @@
             android:label="@string/app_name"
             android:theme="@style/Theme.DroidPadMacOS" />
 
-        <!-- Discoverable/Pairing Activity -->
-        <activity
-            android:name=".DiscoverableActivity"
-            android:exported="false"
-            android:theme="@style/Theme.DroidPadMacOS" />
-
         <!-- Full Screen Trackpad -->
         <activity
             android:name=".FullScreenTrackpadActivity"
             android:exported="false"
             android:screenOrientation="sensorLandscape"
-            android:theme="@style/Theme.DroidPadMacOS" />
-
-        <!-- Onboarding Activity -->
-        <activity
-            android:name=".OnboardingActivity"
-            android:exported="false"
             android:theme="@style/Theme.DroidPadMacOS" />
 
         <!-- Help Activity -->

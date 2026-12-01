@@ -1,8 +1,8 @@
 package com.dps.droidpadmacos.viewmodel
 
 import android.app.Application
+import android.os.SystemClock
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,10 +11,13 @@ import com.dps.droidpadmacos.bluetooth.HidConstants
 import com.dps.droidpadmacos.data.DeviceHistoryManager
 import com.dps.droidpadmacos.util.RetryManager
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicInteger
 
 class TrackpadViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -28,147 +31,124 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
     val isProfileReady: StateFlow<Boolean> = bluetoothService.isProfileReady
     val recentDevices: StateFlow<List<com.dps.droidpadmacos.data.ConnectedDevice>> = deviceHistoryManager.recentDevices
 
-    // Mouse movement accumulator for smoother movement (thread-safe with atomic operations)
-    private val accumulatedX = AtomicInteger(0)
-    private val accumulatedY = AtomicInteger(0)
-    private val SCALE_FACTOR = 100 // To convert float to int for atomic operations
-
-    // Current mouse button state so movement reports include pressed buttons (for drag/select)
-    private val currentButtons = AtomicInteger(HidConstants.BUTTON_NONE.toInt())
+    // Separate sources so ending a gesture cannot release a held physical button.
+    private var gestureButtons = 0
+    private var physicalButtons = 0
+    private val clickReports = Mutex()
+    private var tapButtons = 0
+    private val buttonState: Byte get() = (gestureButtons or physicalButtons or tapButtons).toByte()
 
     // Connection retry management
     private val retryManager = RetryManager()
     private var autoReconnectJob: Job? = null
-    private var shouldAutoReconnect = false
-    private var userInitiatedDisconnect = false
-    private var lastConnectedDeviceAddress: String? = null
+    private var actionJob: Job? = null
+    private var pairingDeadline = 0L
+    private var managesConnection = false
+    private var reconnectOnLoss = false
 
     init {
-        // Observe connection state and save connected devices
         viewModelScope.launch {
-            var previousState: BluetoothHidService.ConnectionState? = null
-
+            var previous: BluetoothHidService.ConnectionState? = null
             connectionState.collect { state ->
-                android.util.Log.d("TrackpadViewModel", "Connection state changed: $state")
-                if (state is BluetoothHidService.ConnectionState.Connected) {
-                    android.util.Log.d("TrackpadViewModel", "Saving device: ${state.deviceName} (${state.deviceAddress})")
-                    if (state.deviceAddress.isNotEmpty()) {
-                        deviceHistoryManager.addDevice(state.deviceName, state.deviceAddress)
-                        lastConnectedDeviceAddress = state.deviceAddress
-                    }
-
-                    // Successfully connected - stop any pending auto-reconnect attempts
+                if (managesConnection && state is BluetoothHidService.ConnectionState.Connected) {
+                    reconnectOnLoss = true
                     stopAutoReconnect()
-                    // Once we have a successful connection, we can auto-reconnect on future drops
-                    userInitiatedDisconnect = false
-                    shouldAutoReconnect = true
-                } else if (state is BluetoothHidService.ConnectionState.Disconnected ||
-                    state is BluetoothHidService.ConnectionState.Error
-                ) {
-                    val wasPreviouslyConnected = previousState is BluetoothHidService.ConnectionState.Connected
-
-                    if (wasPreviouslyConnected &&
-                        shouldAutoReconnect &&
-                        !userInitiatedDisconnect
-                    ) {
-                        android.util.Log.d("TrackpadViewModel", "Connection lost unexpectedly, starting auto-reconnect")
-                        startAutoReconnect()
-                    }
+                    if (state.deviceAddress.isNotEmpty()) deviceHistoryManager.addDevice(state.deviceName, state.deviceAddress)
+                } else if (previous is BluetoothHidService.ConnectionState.Connected && reconnectOnLoss && autoReconnectEnabled()) {
+                    startAutoReconnect()
                 }
-
-                previousState = state
+                previous = state
             }
         }
     }
 
-    fun registerDevice() {
-        android.util.Log.d("TrackpadViewModel", "registerDevice() called")
-        viewModelScope.launch {
-            val result = bluetoothService.registerHidDevice()
-            android.util.Log.d("TrackpadViewModel", "registerDevice() result: $result")
+    private fun autoReconnectEnabled() = getApplication<Application>()
+        .getSharedPreferences("DroidPadSettings", android.content.Context.MODE_PRIVATE)
+        .getBoolean("auto_reconnect", true)
+
+    private fun stopPendingAction() {
+        actionJob?.cancel()
+        endPairingVisibility()
+        reconnectOnLoss = false
+        stopAutoReconnect()
+    }
+
+    private suspend fun ensureRegistered(): Boolean {
+        if (!bluetoothService.initialize()) return false
+        if (withTimeoutOrNull(8_000) { isProfileReady.first { it } } != true) {
+            bluetoothService.profileTimedOut()
+            bluetoothService.reportError("Bluetooth input is unavailable. Turn Bluetooth on and try pairing again.")
+            return false
+        }
+        if (isRegistered.value) return true
+        if (!bluetoothService.registerHidDevice()) return false
+        if (withTimeoutOrNull(8_000) { isRegistered.first { it } } == true) return true
+        bluetoothService.reportError("The phone could not start trackpad mode. Try pairing again.")
+        return false
+    }
+
+    fun preparePairing(visibleForSeconds: Int) {
+        stopPendingAction()
+        if (visibleForSeconds <= 0) return
+        managesConnection = true
+        pairingDeadline = SystemClock.elapsedRealtime() + visibleForSeconds.coerceAtMost(300) * 1000L
+        actionJob = viewModelScope.launch {
+            if (ensureRegistered()) bluetoothService.announceNearby(pairingDeadline - SystemClock.elapsedRealtime())
         }
     }
 
-    fun unregisterDevice() {
-        viewModelScope.launch {
-            // Treat unregister as an explicit user action - don't auto-reconnect
-            userInitiatedDisconnect = true
-            shouldAutoReconnect = false
-            stopAutoReconnect()
+    fun endPairingVisibility() {
+        pairingDeadline = 0L
+        bluetoothService.stopAnnouncement()
+    }
+
+    fun cancelPairing() {
+        stopPendingAction()
+        if (connectionState.value !is BluetoothHidService.ConnectionState.Connected) {
             bluetoothService.unregisterHidDevice()
         }
     }
 
-    fun connectToDevice(device: BluetoothDevice) {
-        android.util.Log.d("TrackpadViewModel", "connectToDevice() called for: ${device.name} (${device.address})")
-        viewModelScope.launch {
-            android.util.Log.d("TrackpadViewModel", "Calling bluetoothService.connect()...")
-            bluetoothService.connect(device)
-            android.util.Log.d("TrackpadViewModel", "bluetoothService.connect() returned")
-        }
+    fun registerDevice() {
+        managesConnection = true
+        actionJob?.cancel()
+        actionJob = viewModelScope.launch { ensureRegistered() }
     }
 
+    fun unregisterDevice() = cancelPairing()
+
     fun disconnect() {
-        viewModelScope.launch {
-            // Explicit user disconnect - disable auto-reconnect for this session
-            userInitiatedDisconnect = true
-            shouldAutoReconnect = false
-            stopAutoReconnect()
-            bluetoothService.disconnect()
-        }
+        stopPendingAction()
+        bluetoothService.disconnect()
     }
 
     fun sendMouseMovement(deltaX: Int, deltaY: Int) {
-        // Accumulate movement using atomic operations
-        val newX = accumulatedX.addAndGet(deltaX * SCALE_FACTOR)
-        val newY = accumulatedY.addAndGet(deltaY * SCALE_FACTOR)
-
-        // Convert back from scaled integer to actual value
-        val currentX = newX / SCALE_FACTOR
-        val currentY = newY / SCALE_FACTOR
-
-        // Send movement in chunks that fit in byte range (-127 to 127)
-        val sendX = currentX.coerceIn(-127, 127).toByte()
-        val sendY = currentY.coerceIn(-127, 127).toByte()
-
-        if (sendX != 0.toByte() || sendY != 0.toByte()) {
-            val buttons = currentButtons.get().toByte()
-            android.util.Log.d(
-                "TrackpadViewModel",
-                "Sending to BT - X: $sendX, Y: $sendY, Buttons: $buttons (input was X:$deltaX, Y:$deltaY)"
-            )
-            bluetoothService.sendMouseReport(
-                buttons,
-                sendX,
-                sendY,
-                0
-            )
-
-            // Subtract what we sent from accumulator (thread-safe)
-            accumulatedX.addAndGet(-sendX.toInt() * SCALE_FACTOR)
-            accumulatedY.addAndGet(-sendY.toInt() * SCALE_FACTOR)
+        var remainingX = deltaX
+        var remainingY = deltaY
+        while (remainingX != 0 || remainingY != 0) {
+            val x = remainingX.coerceIn(-127, 127)
+            val y = remainingY.coerceIn(-127, 127)
+            if (!bluetoothService.sendMouseReport(buttonState, x.toByte(), y.toByte(), 0)) return
+            remainingX -= x
+            remainingY -= y
         }
     }
 
-    fun sendLeftClick() {
-        viewModelScope.launch {
-            // Press
-            sendMouseButtonPress(HidConstants.BUTTON_LEFT)
-            // Small delay
-            kotlinx.coroutines.delay(50)
-            // Release
-            sendMouseButtonRelease()
-        }
-    }
+    fun sendLeftClick() = click(HidConstants.BUTTON_LEFT)
 
-    fun sendRightClick() {
+    fun sendRightClick() = click(HidConstants.BUTTON_RIGHT)
+
+    private fun click(button: Byte) {
         viewModelScope.launch {
-            // Press
-            sendMouseButtonPress(HidConstants.BUTTON_RIGHT)
-            // Small delay
-            kotlinx.coroutines.delay(50)
-            // Release
-            sendMouseButtonRelease()
+            clickReports.withLock {
+                tapButtons = button.toInt()
+                try {
+                    if (bluetoothService.sendMouseReport(buttonState, 0, 0, 0)) delay(45)
+                } finally {
+                    tapButtons = 0
+                    bluetoothService.sendMouseReport(buttonState, 0, 0, 0)
+                }
+            }
         }
     }
 
@@ -176,7 +156,7 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
         if (deltaY != 0) {
             val scrollAmount = deltaY.coerceIn(-127, 127).toByte()
             bluetoothService.sendMouseReport(
-                HidConstants.BUTTON_NONE,
+                buttonState,
                 0,
                 0,
                 scrollAmount
@@ -232,16 +212,19 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setPhysicalButton(button: Byte, pressed: Boolean) {
+        physicalButtons = if (pressed) physicalButtons or button.toInt() else physicalButtons and button.toInt().inv()
+        bluetoothService.sendMouseReport(buttonState, 0, 0, 0)
+    }
+
     fun sendMouseButtonPress(button: Byte) {
-        // Update current button state and send a button-only report
-        val newButtons = currentButtons.updateAndGet { it or button.toInt() }.toByte()
-        bluetoothService.sendMouseReport(newButtons, 0, 0, 0)
+        gestureButtons = gestureButtons or button.toInt()
+        bluetoothService.sendMouseReport(buttonState, 0, 0, 0)
     }
 
     fun sendMouseButtonRelease() {
-        // Clear all buttons and send a button-only report
-        currentButtons.set(HidConstants.BUTTON_NONE.toInt())
-        bluetoothService.sendMouseReport(HidConstants.BUTTON_NONE, 0, 0, 0)
+        gestureButtons = 0
+        bluetoothService.sendMouseReport(buttonState, 0, 0, 0)
     }
 
     // Common macOS keyboard shortcuts
@@ -344,140 +327,46 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun connectToDeviceByAddress(address: String): Boolean {
-        android.util.Log.d("TrackpadViewModel", "=== Quick Connect Started ===")
-        android.util.Log.d("TrackpadViewModel", "Attempting to connect to device: $address")
-        android.util.Log.d("TrackpadViewModel", "Current connection state: ${connectionState.value}")
-        android.util.Log.d("TrackpadViewModel", "Is registered: ${isRegistered.value}")
-        android.util.Log.d("TrackpadViewModel", "Is profile ready: ${isProfileReady.value}")
+        if (!BluetoothAdapter.checkBluetoothAddress(address) || bluetoothAdapter == null) return false
+        stopPendingAction()
+        managesConnection = true
+        actionJob = viewModelScope.launch { reconnect(address) }
+        return true
+    }
 
-        // Enable auto-reconnect for this target
-        shouldAutoReconnect = true
-        userInitiatedDisconnect = false
-        lastConnectedDeviceAddress = address
-
-        // Check if HID is registered
-        if (!isRegistered.value) {
-            android.util.Log.w("TrackpadViewModel", "HID device not registered! Registering first...")
-            registerDevice()
-            // Give it a moment to register, then try connecting
-            viewModelScope.launch {
-                kotlinx.coroutines.delay(1500)
-                val device = bluetoothAdapter?.getRemoteDevice(address)
-                if (device != null) {
-                    android.util.Log.d("TrackpadViewModel", "After registration, connecting to: ${device.name} (${device.address})")
-                    connectToDevice(device)
-                } else {
-                    android.util.Log.e("TrackpadViewModel", "Device not found after registration: $address")
-                }
-            }
-            return true
+    private suspend fun reconnect(address: String) {
+        if (!ensureRegistered()) return
+        val remote = bluetoothAdapter?.getRemoteDevice(address) ?: return
+        if (!bluetoothService.connect(remote)) return
+        val outcome = withTimeoutOrNull(12_000) {
+            connectionState.first { it !is BluetoothHidService.ConnectionState.Connecting }
         }
-
-        val device = bluetoothAdapter?.getRemoteDevice(address)
-        return if (device != null) {
-            android.util.Log.d("TrackpadViewModel", "Device found: ${device.name} (${device.address})")
-            android.util.Log.d("TrackpadViewModel", "Calling connectToDevice()...")
-            connectToDevice(device)
-            true
-        } else {
-            android.util.Log.e("TrackpadViewModel", "Device not found: $address")
-            false
+        if (outcome !is BluetoothHidService.ConnectionState.Connected && outcome !is BluetoothHidService.ConnectionState.Error) {
+            bluetoothService.reportError("Couldn’t reconnect to your Mac. Open its Bluetooth settings and try again.")
         }
     }
 
-    fun clearDeviceHistory() {
+    fun clearDeviceHistory() = deviceHistoryManager.clearHistory()
+
+    fun resetAllConnections() {
+        stopPendingAction()
+        bluetoothService.resetAndClearConnections()
         deviceHistoryManager.clearHistory()
     }
 
-    fun resetAllConnections() {
-        viewModelScope.launch {
-            android.util.Log.d("TrackpadViewModel", "Resetting all connections and clearing history...")
-            userInitiatedDisconnect = true
-            shouldAutoReconnect = false
-            stopAutoReconnect()
-            bluetoothService.resetAndClearConnections()
-            deviceHistoryManager.clearHistory()
-        }
-    }
-
     fun attemptAutoReconnect() {
-        viewModelScope.launch {
-            android.util.Log.d("TrackpadViewModel", "Attempting auto-reconnect...")
-
-            // Initialize Bluetooth HID profile (requires permissions to be granted)
-            bluetoothService.initialize()
-
-            // Wait for HID profile to be ready (with timeout)
-            android.util.Log.d("TrackpadViewModel", "Waiting for HID profile to be ready...")
-            try {
-                kotlinx.coroutines.withTimeout(5000) {
-                    isProfileReady.first { it }
-                }
-                android.util.Log.d("TrackpadViewModel", "HID profile is ready")
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                android.util.Log.e("TrackpadViewModel", "Timeout waiting for HID profile")
-                return@launch
-            }
-
-            // Check if already registered
-            if (!isRegistered.value) {
-                android.util.Log.d("TrackpadViewModel", "Not registered, registering HID device first...")
-                registerDevice()
-                // Wait a bit for registration to complete
-                kotlinx.coroutines.delay(1000)
-            }
-
-            // Check if already connected
-            if (connectionState.value is BluetoothHidService.ConnectionState.Connected) {
-                android.util.Log.d("TrackpadViewModel", "Already connected, skipping auto-reconnect")
-                return@launch
-            }
-
-            // Try to connect to last device
-            val lastDeviceAddress = lastConnectedDeviceAddress
-                ?: deviceHistoryManager.getLastConnectedDeviceAddress()
-            if (lastDeviceAddress != null) {
-                android.util.Log.d("TrackpadViewModel", "Attempting to reconnect to last device: $lastDeviceAddress")
-                connectToDeviceByAddress(lastDeviceAddress)
-            } else {
-                android.util.Log.d("TrackpadViewModel", "No last device found, waiting for manual connection")
-            }
-        }
+        if (!autoReconnectEnabled() || connectionState.value is BluetoothHidService.ConnectionState.Connected) return
+        deviceHistoryManager.getLastConnectedDeviceAddress()?.let(::connectToDeviceByAddress)
     }
 
     private fun startAutoReconnect() {
-        if (autoReconnectJob?.isActive == true) {
-            android.util.Log.d("TrackpadViewModel", "Auto-reconnect already in progress")
-            return
-        }
-
-        val targetAddress = lastConnectedDeviceAddress
-            ?: deviceHistoryManager.getLastConnectedDeviceAddress()
-
-        if (targetAddress == null) {
-            android.util.Log.w("TrackpadViewModel", "No device available for auto-reconnect")
-            return
-        }
-
+        val address = deviceHistoryManager.getLastConnectedDeviceAddress() ?: return
+        if (autoReconnectJob?.isActive == true) return
         autoReconnectJob = viewModelScope.launch {
             retryManager.reset()
-
-            while (shouldAutoReconnect && retryManager.canRetry()) {
-                val canContinue = retryManager.waitForRetry()
-                if (!canContinue || !shouldAutoReconnect) {
-                    break
-                }
-
-                android.util.Log.d(
-                    "TrackpadViewModel",
-                    "Auto-reconnect attempt ${retryManager.getCurrentRetry()} to $targetAddress"
-                )
-
-                val success = connectToDeviceByAddress(targetAddress)
-                if (success) {
-                    // Connection attempt dispatched - actual result handled via connectionState
-                    // If we truly reconnect, the Connected state will stop retries
-                }
+            while (reconnectOnLoss && autoReconnectEnabled() && retryManager.waitForRetry()) {
+                reconnect(address)
+                if (connectionState.value is BluetoothHidService.ConnectionState.Connected) break
             }
         }
     }
@@ -486,11 +375,5 @@ class TrackpadViewModel(application: Application) : AndroidViewModel(application
         autoReconnectJob?.cancel()
         autoReconnectJob = null
         retryManager.reset()
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        // Don't cleanup singleton service when ViewModel is destroyed
-        // Service will be cleaned up when application is destroyed
     }
 }

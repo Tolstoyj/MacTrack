@@ -6,6 +6,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -27,6 +35,13 @@ fun FullQwertyKeyboard(
     scale: Float,
     onGestureInfo: (String) -> Unit
 ) {
+    var modifiers by rememberSaveable { mutableIntStateOf(0) }
+    fun send(code: Byte) {
+        viewModel.sendKeyPress(modifiers.toByte(), code)
+        modifiers = 0
+    }
+    fun toggle(modifier: Byte) { modifiers = modifiers xor modifier.toInt() }
+    fun armed(modifier: Byte) = modifiers and modifier.toInt() != 0
     val keySize = (48.dp * scale)
     val spacing = (4.dp * scale)
 
@@ -57,7 +72,7 @@ fun FullQwertyKeyboard(
                         else -> HidConstants.KEY_NONE
                     }
                     if (keyCode != HidConstants.KEY_NONE) {
-                        viewModel.sendKeyPress(HidConstants.MOD_NONE, keyCode)
+                        send(keyCode)
                     }
                     onGestureInfo("Key: $key")
                 }
@@ -86,7 +101,7 @@ fun FullQwertyKeyboard(
                         else -> HidConstants.KEY_NONE
                     }
                     if (keyCode != HidConstants.KEY_NONE) {
-                        viewModel.sendKeyPress(HidConstants.MOD_NONE, keyCode)
+                        send(keyCode)
                     }
                     onGestureInfo("Key: $key")
                 }
@@ -115,7 +130,7 @@ fun FullQwertyKeyboard(
                         else -> HidConstants.KEY_NONE
                     }
                     if (keyCode != HidConstants.KEY_NONE) {
-                        viewModel.sendKeyPress(HidConstants.MOD_NONE, keyCode)
+                        send(keyCode)
                     }
                     onGestureInfo("Key: $key")
                 }
@@ -129,8 +144,9 @@ fun FullQwertyKeyboard(
             horizontalArrangement = Arrangement.Center
         ) {
             // Shift key
-            KeyButton("⇧", "Shift", keySize * 1.5f, theme) {
+            KeyButton("⇧", "Shift", keySize * 1.5f, theme, selected = armed(HidConstants.MOD_LEFT_SHIFT)) {
                 // Handle shift
+                toggle(HidConstants.MOD_LEFT_SHIFT)
                 onGestureInfo("Shift")
             }
             Spacer(Modifier.width(spacing))
@@ -148,7 +164,7 @@ fun FullQwertyKeyboard(
                         else -> HidConstants.KEY_NONE
                     }
                     if (keyCode != HidConstants.KEY_NONE) {
-                        viewModel.sendKeyPress(HidConstants.MOD_NONE, keyCode)
+                        send(keyCode)
                     }
                     onGestureInfo("Key: $key")
                 }
@@ -157,7 +173,7 @@ fun FullQwertyKeyboard(
 
             // Backspace key
             KeyButton("⌫", "Del", keySize * 1.5f, theme) {
-                viewModel.sendKeyPress(HidConstants.KEY_BACKSPACE)
+                send(HidConstants.KEY_BACKSPACE)
                 onGestureInfo("Backspace")
             }
         }
@@ -167,30 +183,33 @@ fun FullQwertyKeyboard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.Center
         ) {
-            KeyButton("Ctrl", null, keySize * 1.2f, theme) {
+            KeyButton("Ctrl", null, keySize * 1.2f, theme, selected = armed(HidConstants.MOD_LEFT_CTRL)) {
+                toggle(HidConstants.MOD_LEFT_CTRL)
                 onGestureInfo("Ctrl")
             }
             Spacer(Modifier.width(spacing))
 
-            KeyButton("⌘", "Cmd", keySize, theme) {
+            KeyButton("⌘", "Cmd", keySize, theme, selected = armed(HidConstants.MOD_LEFT_GUI)) {
+                toggle(HidConstants.MOD_LEFT_GUI)
                 onGestureInfo("Cmd")
             }
             Spacer(Modifier.width(spacing))
 
             // Space bar
             KeyButton("Space", null, keySize * 4f, theme) {
-                viewModel.sendKeyPress(HidConstants.KEY_SPACE)
+                send(HidConstants.KEY_SPACE)
                 onGestureInfo("Space")
             }
             Spacer(Modifier.width(spacing))
 
-            KeyButton("Alt", null, keySize, theme) {
+            KeyButton("Alt", null, keySize, theme, selected = armed(HidConstants.MOD_LEFT_ALT)) {
+                toggle(HidConstants.MOD_LEFT_ALT)
                 onGestureInfo("Alt")
             }
             Spacer(Modifier.width(spacing))
 
             KeyButton("↵", "Enter", keySize * 1.2f, theme) {
-                viewModel.sendKeyPress(HidConstants.KEY_ENTER)
+                send(HidConstants.KEY_ENTER)
                 onGestureInfo("Enter")
             }
         }
@@ -311,14 +330,7 @@ fun FunctionKeysLayout(
         ) {
             for (i in 1..6) {
                 KeyButton("F$i", null, keySize, theme) {
-                    when (i) {
-                        1 -> viewModel.sendBrightnessDown()
-                        2 -> viewModel.sendBrightnessUp()
-                        3 -> viewModel.sendMissionControl()
-                        4 -> viewModel.sendKeyPress(HidConstants.MOD_NONE, HidConstants.KEY_F4)
-                        5 -> viewModel.sendKeyPress(HidConstants.MOD_NONE, HidConstants.KEY_F5)
-                        6 -> viewModel.sendKeyPress(HidConstants.MOD_NONE, HidConstants.KEY_F6)
-                    }
+                    viewModel.sendKeyPress((HidConstants.KEY_F1 + i - 1).toByte())
                     onGestureInfo("F$i")
                 }
             }
@@ -331,14 +343,7 @@ fun FunctionKeysLayout(
         ) {
             for (i in 7..12) {
                 KeyButton("F$i", null, keySize, theme) {
-                    when (i) {
-                        7 -> viewModel.sendPreviousTrack()
-                        8 -> viewModel.sendPlayPause()
-                        9 -> viewModel.sendNextTrack()
-                        10 -> viewModel.sendMute()
-                        11 -> viewModel.sendVolumeDown()
-                        12 -> viewModel.sendVolumeUp()
-                    }
+                    viewModel.sendKeyPress((HidConstants.KEY_F1 + i - 1).toByte())
                     onGestureInfo("F$i")
                 }
             }
@@ -415,12 +420,15 @@ fun ArrowKeysLayout(
         // Navigation keys row 1
         Row(horizontalArrangement = Arrangement.spacedBy(spacing)) {
             KeyButton("Home", null, keySize * 1.2f, theme) {
+                viewModel.sendKeyPress(0x4A.toByte())
                 onGestureInfo("Home")
             }
             KeyButton("PgUp", "Page Up", keySize * 1.2f, theme) {
+                viewModel.sendKeyPress(0x4B.toByte())
                 onGestureInfo("Page Up")
             }
             KeyButton("End", null, keySize * 1.2f, theme) {
+                viewModel.sendKeyPress(0x4D.toByte())
                 onGestureInfo("End")
             }
         }
@@ -460,6 +468,7 @@ fun ArrowKeysLayout(
                 onGestureInfo("Delete")
             }
             KeyButton("PgDn", "Page Down", keySize * 1.2f, theme) {
+                viewModel.sendKeyPress(0x4E.toByte())
                 onGestureInfo("Page Down")
             }
             KeyButton("Tab", null, keySize * 1.2f, theme) {
@@ -479,18 +488,23 @@ private fun KeyButton(
     subtitle: String?,
     width: androidx.compose.ui.unit.Dp,
     theme: KeyboardTheme,
+    selected: Boolean = false,
     onClick: () -> Unit
 ) {
     val colors = getThemeColors(theme)
+    val showHints = LocalContext.current.getSharedPreferences("DroidPadSettings", android.content.Context.MODE_PRIVATE)
+        .getBoolean("show_keyboard_hints", true)
 
     Surface(
         modifier = Modifier
             .width(width)
             .height(56.dp)
+            .semantics { if (selected) stateDescription = "Selected" }
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(8.dp),
         color = colors.background,
-        shadowElevation = 4.dp
+        border = if (selected) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+        shadowElevation = 2.dp
     ) {
         Box(
             modifier = Modifier
@@ -518,7 +532,7 @@ private fun KeyButton(
                     fontWeight = FontWeight.Bold,
                     color = colors.text
                 )
-                subtitle?.let {
+                subtitle?.takeIf { showHints }?.let {
                     Text(
                         text = it,
                         fontSize = 10.sp,

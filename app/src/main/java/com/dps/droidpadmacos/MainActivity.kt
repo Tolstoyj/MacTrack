@@ -3,715 +3,255 @@ package com.dps.droidpadmacos
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.media.ToneGenerator
-import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.launch
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.background
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bluetooth
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import com.dps.droidpadmacos.bluetooth.BluetoothHidService
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.dps.droidpadmacos.bluetooth.BluetoothHidService.ConnectionState
+import com.dps.droidpadmacos.ui.screens.ConnectionScreen
 import com.dps.droidpadmacos.ui.theme.DroidPadMacOSTheme
-import com.dps.droidpadmacos.ui.theme.extendedColors
 import com.dps.droidpadmacos.viewmodel.TrackpadViewModel
+import kotlinx.coroutines.launch
 
+@SuppressLint("MissingPermission")
 class MainActivity : ComponentActivity() {
-
     private val viewModel: TrackpadViewModel by viewModels()
+    private val adapter: BluetoothAdapter? by lazy { getSystemService(BluetoothManager::class.java)?.adapter }
 
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val allGranted = permissions.values.all { it }
-        if (allGranted) {
-            // Permissions granted - now safe to initialize Bluetooth
-            viewModel.attemptAutoReconnect()
+    // An empty address means a new pairing. A nonempty address means reconnect to that Mac.
+    private var pendingAddress: String? = null
+    private var waitingForAppSettings = false
+    private var openedAddress: String? = null
+    private var didTryAutoConnect = false
+    private var permissionAsked = false
+    private var settingsNeeded by mutableStateOf(false)
+    private var bluetoothOn by mutableStateOf(false)
+    private var phoneName by mutableStateOf("")
+    private var visibleUntil by mutableLongStateOf(0L)
+    private var feedback by mutableStateOf<String?>(null)
+
+    private val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) arrayOf(
+        Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN,
+        Manifest.permission.BLUETOOTH_ADVERTISE
+    ) else emptyArray()
+
+    private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (hasAccess()) {
+            refreshBluetooth()
+            continueAction()
         } else {
-            android.util.Log.e("MainActivity", "Bluetooth permissions not granted")
+            val missing = permissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            settingsNeeded = missing.any { !shouldShowRequestPermissionRationale(it) }
+            feedback = if (settingsNeeded) "Allow Nearby devices in DroidPad’s app settings to connect."
+                else "Allow nearby device access so your Mac can pair with this phone."
+            pendingAddress = null
         }
     }
 
-    private val discoverableLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        android.util.Log.d("MainActivity", "Discoverability result code: ${result.resultCode}")
+    private val enableRequest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        refreshBluetooth()
+        if (bluetoothOn) continueAction() else {
+            pendingAddress = null
+            feedback = "Turn on Bluetooth to connect to your Mac."
+        }
+    }
 
-        // Result codes: RESULT_CANCELED (-1), or the duration in seconds (e.g., 120, 300)
-        if (result.resultCode > 0) {
-            // Device is now discoverable - register HID device
-            android.util.Log.d("MainActivity", "✅ Device is NOW DISCOVERABLE for ${result.resultCode} seconds")
-            viewModel.registerDevice()
-
-            // Navigate to DiscoverableActivity to show pairing screen
-            android.util.Log.d("MainActivity", "Navigating to DiscoverableActivity...")
-            val intent = Intent(this, DiscoverableActivity::class.java)
-            startActivity(intent)
+    private val visibilityRequest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        pendingAddress = null
+        if (result.resultCode > 0 && hasAccess()) {
+            refreshBluetooth()
+            visibleUntil = SystemClock.elapsedRealtime() + result.resultCode * 1000L
+            feedback = null
+            viewModel.preparePairing(result.resultCode)
         } else {
-            android.util.Log.w("MainActivity", "❌ User denied discoverability request or cancelled (code: ${result.resultCode})")
-            android.widget.Toast.makeText(
-                this,
-                "Bluetooth discoverability is required to pair with Mac",
-                android.widget.Toast.LENGTH_LONG
-            ).show()
+            feedback = "Pairing paused. Choose Pair with Mac when you’re ready."
         }
     }
 
-    fun requestDiscoverable() {
-        android.util.Log.d("MainActivity", "🔵 Requesting Bluetooth discoverability...")
-
-        // Ensure we have required Bluetooth permissions on Android 12+
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val requiredPermissions = arrayOf(
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_ADVERTISE
-            )
-
-            val missingPermission = requiredPermissions.any {
-                ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+    private val bluetoothChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            refreshBluetooth()
+            if (visibleUntil != 0L && (!bluetoothOn ||
+                (intent.action == BluetoothAdapter.ACTION_SCAN_MODE_CHANGED &&
+                    intent.getIntExtra(BluetoothAdapter.EXTRA_SCAN_MODE, -1) != BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE))) {
+                visibleUntil = 0L
+                feedback = "The pairing window ended. You can start it again."
+                viewModel.endPairingVisibility()
             }
-
-            if (missingPermission) {
-                android.util.Log.w("MainActivity", "Bluetooth permissions missing, requesting before discoverable")
-                requestBluetoothPermissions()
-                android.widget.Toast.makeText(
-                    this,
-                    "Bluetooth permissions are required to make device discoverable",
-                    android.widget.Toast.LENGTH_LONG
-                ).show()
-                return
-            }
-        }
-
-        // Check if Bluetooth is enabled
-        @Suppress("DEPRECATION")
-        val bluetoothAdapter = BluetoothAdapter.getDefaultAdapter()
-        if (bluetoothAdapter == null) {
-            android.util.Log.e("MainActivity", "Bluetooth adapter is null")
-            android.widget.Toast.makeText(
-                this,
-                "Bluetooth is not supported on this device",
-                android.widget.Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        if (!bluetoothAdapter.isEnabled) {
-            android.util.Log.e("MainActivity", "Bluetooth is not enabled")
-            android.widget.Toast.makeText(
-                this,
-                "Please enable Bluetooth first",
-                android.widget.Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        // Log current scan mode
-        val scanMode = bluetoothAdapter.scanMode
-        android.util.Log.d("MainActivity", "Current scan mode: $scanMode (${getScanModeName(scanMode)})")
-
-        val discoverableIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300) // 5 minutes
-        }
-
-        try {
-            discoverableLauncher.launch(discoverableIntent)
-            android.util.Log.d("MainActivity", "Discoverability intent launched successfully")
-        } catch (e: Exception) {
-            android.util.Log.e("MainActivity", "Failed to launch discoverability intent", e)
-            android.widget.Toast.makeText(
-                this,
-                "Failed to request Bluetooth discoverability: ${e.message}",
-                android.widget.Toast.LENGTH_LONG
-            ).show()
-        }
-    }
-
-    private fun getScanModeName(scanMode: Int): String {
-        return when (scanMode) {
-            BluetoothAdapter.SCAN_MODE_NONE -> "NONE (not discoverable)"
-            BluetoothAdapter.SCAN_MODE_CONNECTABLE -> "CONNECTABLE (not discoverable)"
-            BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE -> "CONNECTABLE_DISCOVERABLE"
-            else -> "UNKNOWN ($scanMode)"
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
-        requestBluetoothPermissions()
-
-        // Observe Bluetooth connection state to play beep and navigate
+        permissionsState(savedInstanceState)
+        refreshBluetooth()
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
+            addAction(BluetoothAdapter.ACTION_SCAN_MODE_CHANGED)
+        }
+        ContextCompat.registerReceiver(this, bluetoothChanges, filter, ContextCompat.RECEIVER_EXPORTED)
         lifecycleScope.launch {
-            viewModel.connectionState.collect { state ->
-                if (state is BluetoothHidService.ConnectionState.Connected) {
-                    // Start foreground service to keep connection alive
-                    ConnectionForegroundService.start(
-                        context = this@MainActivity,
-                        deviceName = state.deviceName,
-                        deviceAddress = state.deviceAddress
-                    )
-
-                    playConnectionBeep()
-                    // Navigate to full-screen trackpad
-                    val intent = Intent(this@MainActivity, FullScreenTrackpadActivity::class.java)
-                    startActivity(intent)
-                } else if (state is BluetoothHidService.ConnectionState.Disconnected ||
-                    state is BluetoothHidService.ConnectionState.Error
-                ) {
-                    ConnectionForegroundService.stop(this@MainActivity)
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                viewModel.connectionState.collect { state ->
+                    if (state is ConnectionState.Connected) {
+                        visibleUntil = 0L
+                        feedback = null
+                        if (openedAddress != state.deviceAddress) {
+                            openedAddress = state.deviceAddress
+                            ConnectionForegroundService.start(this@MainActivity, state.deviceName, state.deviceAddress)
+                            openTrackpad()
+                        }
+                    } else {
+                        openedAddress = null
+                    }
                 }
             }
         }
-
+        lifecycleScope.launch {
+            viewModel.connectionState.collect { state ->
+                if (state !is ConnectionState.Connected) ConnectionForegroundService.stop(this@MainActivity)
+            }
+        }
         setContent {
             DroidPadMacOSTheme {
-                TrackpadScreen(
-                    viewModel = viewModel,
-                    onRequestDiscoverable = { requestDiscoverable() }
+                val state by viewModel.connectionState.collectAsState()
+                val history by viewModel.recentDevices.collectAsState()
+                ConnectionScreen(
+                    state = state, devices = history, hasAdapter = adapter != null,
+                    bluetoothOn = bluetoothOn, hasAccess = hasAccess(), settingsNeeded = settingsNeeded,
+                    phoneName = phoneName, visibleUntil = visibleUntil, feedback = feedback,
+                    onPair = { beginAction("") }, onReconnect = ::beginAction,
+                    onExpire = {
+                        visibleUntil = 0L
+                        feedback = "The pairing window ended. You can start it again."
+                        viewModel.endPairingVisibility()
+                    },
+                    onStopPairing = {
+                        visibleUntil = 0L
+                        feedback = "Pairing ended."
+                        viewModel.cancelPairing()
+                    },
+                    onOpenTrackpad = ::openTrackpad,
+                    onDisconnect = { viewModel.disconnect() },
+                    onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) }
                 )
             }
         }
     }
 
-    private fun playConnectionBeep() {
-        try {
-            val toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
-            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                toneGen.release()
-            }, 200)
-        } catch (e: Exception) {
-            android.util.Log.e("MainActivity", "Failed to play beep", e)
+    private fun permissionsState(saved: Bundle?) {
+        pendingAddress = saved?.getString("pendingAddress")
+        waitingForAppSettings = saved?.getBoolean("waitingForAppSettings") ?: false
+        openedAddress = saved?.getString("openedAddress")
+        visibleUntil = saved?.getLong("visibleUntil") ?: 0L
+        didTryAutoConnect = saved?.getBoolean("didTryAutoConnect") ?: false
+        permissionAsked = getSharedPreferences("pairing", MODE_PRIVATE).getBoolean("asked", false)
+        settingsNeeded = permissionAsked && permissions.any {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED && !shouldShowRequestPermissionRationale(it)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("pendingAddress", pendingAddress)
+        outState.putString("openedAddress", openedAddress)
+        outState.putBoolean("waitingForAppSettings", waitingForAppSettings)
+        outState.putBoolean("didTryAutoConnect", didTryAutoConnect)
+        outState.putLong("visibleUntil", visibleUntil)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBluetooth()
+        if (waitingForAppSettings) {
+            waitingForAppSettings = false
+            if (hasAccess()) continueAction() else pendingAddress = null
+        } else if (!didTryAutoConnect && pendingAddress == null && visibleUntil == 0L && bluetoothOn &&
+            viewModel.recentDevices.value.isNotEmpty() &&
+            getSharedPreferences("DroidPadSettings", MODE_PRIVATE).getBoolean("auto_reconnect", true)
+        ) {
+            didTryAutoConnect = true
+            viewModel.attemptAutoReconnect()
         }
     }
 
     override fun onDestroy() {
+        unregisterReceiver(bluetoothChanges)
         super.onDestroy()
     }
 
-    private fun requestBluetoothPermissions() {
-        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_ADVERTISE
-            )
+    private fun hasAccess() = permissions.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+    private fun refreshBluetooth() {
+        val granted = hasAccess()
+        if (granted) settingsNeeded = false
+        bluetoothOn = granted && adapter?.isEnabled == true
+        phoneName = if (bluetoothOn) adapter?.name.orEmpty() else ""
+    }
+
+    private fun beginAction(address: String) {
+        didTryAutoConnect = true
+        feedback = null
+        pendingAddress = address
+        if (hasAccess()) {
+            continueAction()
+        } else if (settingsNeeded) {
+            waitingForAppSettings = true
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
         } else {
-            arrayOf(
-                Manifest.permission.BLUETOOTH,
-                Manifest.permission.BLUETOOTH_ADMIN
-            )
-        }
-
-        val needsPermission = permissions.any {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-
-        if (needsPermission) {
-            permissionLauncher.launch(permissions)
-        } else {
-            // Permissions already granted - safe to initialize
-            viewModel.attemptAutoReconnect()
+            permissionAsked = true
+            getSharedPreferences("pairing", MODE_PRIVATE).edit().putBoolean("asked", true).apply()
+            permissionRequest.launch(permissions)
         }
     }
-}
 
-@OptIn(ExperimentalComposeUiApi::class)
-@SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
-@Composable
-fun TrackpadScreen(
-    viewModel: TrackpadViewModel,
-    onRequestDiscoverable: () -> Unit
-) {
-    val connectionState by viewModel.connectionState.collectAsState()
-    val isRegistered by viewModel.isRegistered.collectAsState()
-    val recentDevices by viewModel.recentDevices.collectAsState()
-
-    var showAdvanced by remember { mutableStateOf(false) }
-    val context = androidx.compose.ui.platform.LocalContext.current
-
-    val backgroundBrush = remember {
-        Brush.verticalGradient(
-            colors = listOf(
-                Color(0xFF0A0F16),
-                Color(0xFF0F1621)
-            )
-        )
-    }
-
-    Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundBrush),
-        containerColor = Color.Transparent
-    ) { paddingValues ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(backgroundBrush)
-                .padding(paddingValues)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 22.dp)
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    ConnectionBadge(connectionState)
-
-                    Spacer(modifier = Modifier.height(20.dp))
-
-                    Text(
-                        text = "Connect",
-                        style = MaterialTheme.typography.headlineMedium.copy(
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = (-0.5).sp
-                        ),
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Text(
-                        text = "Available Bluetooth devices",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    DeviceList(
-                        recentDevices = recentDevices,
-                        connectionState = connectionState,
-                        onDeviceClick = { viewModel.connectToDeviceByAddress(it.address) }
-                    )
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    when (val state = connectionState) {
-                        is BluetoothHidService.ConnectionState.Registered -> {
-                            StatusHintCard(
-                                title = "Ready to pair",
-                                message = "Open Bluetooth on your Mac and select 'DroidPad Trackpad'.",
-                                actionLabel = "Open Bluetooth",
-                                onAction = {
-                                    val intent = Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
-                                    context.startActivity(intent)
-                                }
-                            )
-                        }
-
-                        is BluetoothHidService.ConnectionState.Error -> {
-                            StatusHintCard(
-                                title = "Connection error",
-                                message = state.message,
-                                accent = MaterialTheme.colorScheme.error
-                            )
-                        }
-
-                        else -> {
-                            Spacer(modifier = Modifier.height(6.dp))
-                        }
-                    }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            when (connectionState) {
-                                is BluetoothHidService.ConnectionState.Disconnected -> onRequestDiscoverable()
-                                is BluetoothHidService.ConnectionState.Connected -> {
-                                    val intent = Intent(context, FullScreenTrackpadActivity::class.java)
-                                    context.startActivity(intent)
-                                }
-                                is BluetoothHidService.ConnectionState.Registered -> onRequestDiscoverable()
-                                else -> {}
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(56.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = when (connectionState) {
-                                is BluetoothHidService.ConnectionState.Connected -> MaterialTheme.extendedColors.success
-                                else -> MaterialTheme.colorScheme.primary
-                            },
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        enabled = connectionState !is BluetoothHidService.ConnectionState.Connecting &&
-                                connectionState !is BluetoothHidService.ConnectionState.Registering
-                    ) {
-                        Text(
-                            text = when (connectionState) {
-                                is BluetoothHidService.ConnectionState.Disconnected -> "Connect"
-                                is BluetoothHidService.ConnectionState.Connected -> "Open Trackpad"
-                                is BluetoothHidService.ConnectionState.Registered -> "Make Discoverable"
-                                is BluetoothHidService.ConnectionState.Connecting -> "Connecting..."
-                                is BluetoothHidService.ConnectionState.Registering -> "Preparing..."
-                                is BluetoothHidService.ConnectionState.Error -> "Try Again"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    FilledTonalButton(
-                        onClick = { onRequestDiscoverable() },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurface
-                        )
-                    ) {
-                        Text(
-                            text = "Scan Again",
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        TextButton(
-                            onClick = {
-                                val intent = Intent(context, SettingsActivity::class.java)
-                                context.startActivity(intent)
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                "Settings",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-
-                        TextButton(
-                            onClick = { showAdvanced = !showAdvanced },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                if (showAdvanced) "Hide Advanced" else "Advanced",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(showAdvanced) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            if (isRegistered) {
-                                OutlinedButton(
-                                    onClick = { viewModel.unregisterDevice() },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = MaterialTheme.colorScheme.error
-                                    )
-                                ) {
-                                    Text("Reset")
-                                }
-                            }
-                            if (connectionState is BluetoothHidService.ConnectionState.Connected) {
-                                OutlinedButton(
-                                    onClick = { viewModel.disconnect() },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Text("Disconnect")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ConnectionBadge(connectionState: BluetoothHidService.ConnectionState) {
-    val accent = MaterialTheme.colorScheme.primary
-    val outline = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-    val badgeColor = when (connectionState) {
-        is BluetoothHidService.ConnectionState.Connected -> MaterialTheme.extendedColors.successContainer
-        is BluetoothHidService.ConnectionState.Registered -> MaterialTheme.extendedColors.infoContainer
-        is BluetoothHidService.ConnectionState.Error -> MaterialTheme.colorScheme.errorContainer
-        else -> MaterialTheme.colorScheme.surfaceVariant
-    }
-
-    Box(
-        modifier = Modifier
-            .size(120.dp)
-            .background(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        accent.copy(alpha = 0.32f),
-                        Color.Transparent
-                    )
-                )
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = badgeColor.copy(alpha = 0.9f),
-            tonalElevation = 0.dp,
-            shadowElevation = 0.dp,
-            border = BorderStroke(1.dp, outline)
-        ) {
-            Box(
-                modifier = Modifier.size(96.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Bluetooth,
-                    contentDescription = "Bluetooth",
-                    tint = when (connectionState) {
-                        is BluetoothHidService.ConnectionState.Connected -> MaterialTheme.extendedColors.success
-                        else -> accent
-                    },
-                    modifier = Modifier.size(44.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeviceList(
-    recentDevices: List<com.dps.droidpadmacos.data.ConnectedDevice>,
-    connectionState: BluetoothHidService.ConnectionState,
-    onDeviceClick: (com.dps.droidpadmacos.data.ConnectedDevice) -> Unit
-) {
-    val activeName = (connectionState as? BluetoothHidService.ConnectionState.Connected)?.deviceName
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            if (recentDevices.isEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = when (connectionState) {
-                            is BluetoothHidService.ConnectionState.Connecting -> "Connecting..."
-                            is BluetoothHidService.ConnectionState.Registering -> "Setting up..."
-                            else -> "Searching..."
-                        },
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+    private fun continueAction() {
+        val address = pendingAddress ?: return
+        try {
+            if (address.isEmpty()) {
+                visibilityRequest.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                    putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+                })
+            } else if (adapter?.isEnabled != true) {
+                enableRequest.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
             } else {
-                recentDevices.take(3).forEachIndexed { index, device ->
-                    val isActive = activeName?.equals(device.name, ignoreCase = true) == true
-                    DeviceRow(
-                        device = device,
-                        status = if (isActive) "Connected" else "Tap to connect",
-                        isActive = isActive,
-                        onClick = { onDeviceClick(device) }
-                    )
-
-                    if (index != recentDevices.take(3).lastIndex) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                    }
+                pendingAddress = null
+                if (!viewModel.connectToDeviceByAddress(address)) {
+                    feedback = "Couldn’t reconnect. Check Bluetooth on your Mac or pair again."
                 }
             }
+        } catch (e: android.content.ActivityNotFoundException) {
+            pendingAddress = null
+            feedback = "This phone couldn’t open Bluetooth setup. Check Bluetooth in Android Settings."
+        } catch (e: SecurityException) {
+            pendingAddress = null
+            feedback = "Allow nearby device access in DroidPad’s app settings and try again."
+            settingsNeeded = !hasAccess()
         }
     }
-}
 
-@Composable
-private fun DeviceRow(
-    device: com.dps.droidpadmacos.data.ConnectedDevice,
-    status: String,
-    isActive: Boolean,
-    onClick: () -> Unit
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable { onClick() },
-        shape = RoundedCornerShape(14.dp),
-        color = if (isActive) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
-        } else {
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)
-        },
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = BorderStroke(
-            1.dp,
-            MaterialTheme.colorScheme.outline.copy(alpha = if (isActive) 0.4f else 0.2f)
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .background(
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
-                            )
-                        ),
-                        shape = CircleShape
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(text = "💻", fontSize = 18.sp)
-            }
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = device.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = status,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                tonalElevation = 0.dp,
-                shadowElevation = 0.dp
-            ) {
-                Text(
-                    text = if (isActive) "Connected" else "Available",
-                    color = if (isActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusHintCard(
-    title: String,
-    message: String,
-    accent: Color = MaterialTheme.colorScheme.primary,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = accent
-            )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (actionLabel != null && onAction != null) {
-                TextButton(
-                    onClick = onAction,
-                    modifier = Modifier.padding(top = 2.dp)
-                ) {
-                    Text(actionLabel, color = accent)
-                }
-            }
-        }
+    private fun openTrackpad() {
+        startActivity(Intent(this, FullScreenTrackpadActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
     }
 }

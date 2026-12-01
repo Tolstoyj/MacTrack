@@ -1,5 +1,7 @@
 # Production-Ready Improvements Summary
 
+This document records the 2025 implementation. See the [current setup guide](README.md) and [changelog](CHANGELOG.md) for the current release.
+
 ## Overview
 This document summarizes the high-priority production-readiness improvements implemented for the DroidPad MacOS Trackpad app.
 

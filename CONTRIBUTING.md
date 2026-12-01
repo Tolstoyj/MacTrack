@@ -81,7 +81,8 @@ Feature suggestions are welcome! Please:
 1. Clone the repository
 2. Open in Android Studio
 3. Sync Gradle dependencies
-4. Run on a device or emulator
+4. Run `./gradlew :app:testDebugUnitTest` and connect a physical Android handset for `./gradlew :app:connectedDebugAndroidTest`.
+5. For Bluetooth changes, verify the phone with a real Mac. Check first pairing, reconnection and an actual drag and right-click. See the [setup and controls](README.md) and [release process](SETUP_GITHUB.md).
 
 ## Code Style
 
@@ -152,3 +153,13 @@ Feel free to:
 
 Thank you for contributing! 🎉
 
+
+## Live Bluetooth acceptance
+
+With the intended Mac already paired to the test phone, the opt-in `MacHidAcceptanceTest` sends pointer motion, a left-button drag and release, a right-click and Escape. Use an empty test window on that Mac. This is a hardware check: the operator verifies the visible pointer, context menu and release. For a Mac named “Test Mac”:
+
+```sh
+./gradlew :app:connectedDebugAndroidTest '-Pandroid.testInstrumentationRunnerArguments.droidpadTestMac=Test%20Mac'
+```
+
+The argument is the URL-encoded Bluetooth name of that one Mac. The default instrumentation run skips the live host test.

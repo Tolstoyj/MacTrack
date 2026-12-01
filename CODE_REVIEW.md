@@ -1,5 +1,7 @@
 # Code Review - DroidPad macOS
 
+This document records the 2025 implementation. See the [current setup guide](README.md) and [changelog](CHANGELOG.md) for the current release.
+
 **Date:** 2025-11-18  
 **Reviewer:** Auto  
 **Status:** ✅ Critical Issue Fixed | 🔍 Additional Improvements Recommended
